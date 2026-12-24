@@ -1,11 +1,116 @@
 const express = require('express');
-const https = require('https');
+const crypto = require('crypto');
 const { dbAsync } = require('../db');
 const { requireAuth } = require('../middleware/auth');
+const { getUserSubscriptionStatus, PREMIUM_PRICE_INR } = require('../services/subscriptionService');
 const { generateResumeAwareQuestions } = require('../services/resumeAwareInterviewService');
 const { enrichMockAnswerEvaluation } = require('../services/explainableFeedbackService');
+const { updateSkillProfileFromAttempt } = require('../services/adaptiveEngineService');
+const { COMPLETED_MOCK_SQL } = require('../services/readinessService');
+const { evaluateMockAnswerWithAI } = require('../services/mockInterviewVoiceService');
+const { invalidateIntelligenceCache } = require('../services/placementIntelligenceService');
+const { processVerifiedActivityReward } = require('../services/gamificationService');
 
 const router = express.Router();
+
+async function assertMockInterviewAccessAndSession(userId, { sessionId, bodyDifficulty = '' } = {}) {
+  const cleanSessionId = String(sessionId || '').trim();
+  if (!cleanSessionId) {
+    return {
+      ok: false,
+      statusCode: 403,
+      body: {
+        success: false,
+        error: 'Valid server-issued Mock Interview session is required. Please start a new interview session.'
+      }
+    };
+  }
+
+  const sessRow = await dbAsync.get(
+    'SELECT * FROM mock_interview_sessions WHERE session_id = ?',
+    [cleanSessionId]
+  );
+  if (!sessRow) {
+    return {
+      ok: false,
+      statusCode: 403,
+      body: {
+        success: false,
+        error: 'Invalid or unrecognized Mock Interview session token.'
+      }
+    };
+  }
+  if (Number(sessRow.user_id) !== Number(userId)) {
+    return {
+      ok: false,
+      statusCode: 403,
+      body: {
+        success: false,
+        error: 'Unauthorized access to Mock Interview session.'
+      }
+    };
+  }
+  if (Number(sessRow.is_completed) === 1) {
+    return {
+      ok: false,
+      statusCode: 409,
+      body: {
+        success: false,
+        error: 'This Mock Interview session has already been completed.'
+      }
+    };
+  }
+
+  const subStatus = await getUserSubscriptionStatus(userId);
+  if (!subStatus.isPremium) {
+    if (
+      sessRow.requested_difficulty === 'Hard' ||
+      sessRow.effective_difficulty === 'Hard' ||
+      String(bodyDifficulty || '') === 'Hard'
+    ) {
+      return {
+        ok: false,
+        statusCode: 403,
+        body: {
+          success: false,
+          premiumRequired: true,
+          upgradeUrl: '/premium',
+          planRequired: 'Premium',
+          priceInr: PREMIUM_PRICE_INR,
+          currentPlan: subStatus.planName,
+          subscriptionStatus: subStatus.status,
+          error: `Advanced Hard AI Mock Interviews require PrepSmart Premium (₹${PREMIUM_PRICE_INR}/month). Upgrade to PrepSmart Premium to unlock.`
+        }
+      };
+    }
+
+    const recentCountRow = await dbAsync.get(
+      `SELECT COUNT(*) AS cnt
+       FROM mock_interviews
+       WHERE user_id = ? AND (${COMPLETED_MOCK_SQL})
+         AND datetime(created_at) >= datetime('now', '-30 days')`,
+      [userId]
+    );
+    if (Number(recentCountRow?.cnt || 0) >= 5) {
+      return {
+        ok: false,
+        statusCode: 403,
+        body: {
+          success: false,
+          premiumRequired: true,
+          upgradeUrl: '/premium',
+          planRequired: 'Premium',
+          priceInr: PREMIUM_PRICE_INR,
+          currentPlan: subStatus.planName,
+          subscriptionStatus: subStatus.status,
+          error: `Free plan allows up to 5 completed AI Mock Interviews every 30 days. Upgrade to PrepSmart Premium (₹${PREMIUM_PRICE_INR}/month) for unlimited interviews.`
+        }
+      };
+    }
+  }
+
+  return { ok: true, subStatus, session: sessRow };
+}
 
 // Question Bank Repository per Target Role & Interview Type
 const QUESTION_BANK = {
@@ -66,7 +171,8 @@ const QUESTION_BANK = {
 
 /**
  * POST /api/mock-interview/start
- * Creates a new mock interview session in SQLite with personalized resume-aware questions
+ * Generates tailored questions without inserting a zero-score placeholder row in SQLite.
+ * Completed sessions are persisted only in POST /api/mock-interview/finish.
  */
 router.post('/start', requireAuth, async (req, res) => {
   try {
@@ -77,6 +183,36 @@ router.post('/start', requireAuth, async (req, res) => {
     const type = interviewType || 'Technical';
     const diffInput = difficulty || 'Adaptive';
 
+    // Free plan includes limited mock interview practice (up to 5 completed sessions/30d); Advanced Hard mode or unlimited requires Premium
+    const subStatus = await getUserSubscriptionStatus(userId);
+    if (!subStatus.isPremium) {
+      if (diffInput === 'Hard') {
+        return res.status(403).json({
+          success: false,
+          premiumRequired: true,
+          upgradeUrl: '/premium',
+          priceInr: PREMIUM_PRICE_INR,
+          error: `Advanced Hard AI Mock Interviews require PrepSmart Premium (₹${PREMIUM_PRICE_INR}/month).`
+        });
+      }
+      const recentCountRow = await dbAsync.get(
+        `SELECT COUNT(*) AS cnt
+         FROM mock_interviews
+         WHERE user_id = ? AND (${COMPLETED_MOCK_SQL})
+           AND datetime(created_at) >= datetime('now', '-30 days')`,
+        [userId]
+      );
+      if (Number(recentCountRow?.cnt || 0) >= 5) {
+        return res.status(403).json({
+          success: false,
+          premiumRequired: true,
+          upgradeUrl: '/premium',
+          priceInr: PREMIUM_PRICE_INR,
+          error: `Free plan allows up to 5 completed AI Mock Interviews every 30 days. Upgrade to Premium (₹${PREMIUM_PRICE_INR}/month) for unlimited interviews.`
+        });
+      }
+    }
+
     // Generate personalized, non-repetitive resume-aware questions
     const { questions: selectedQuestions, effectiveDifficulty } = await generateResumeAwareQuestions(
       userId,
@@ -86,35 +222,26 @@ router.post('/start', requireAuth, async (req, res) => {
       QUESTION_BANK
     );
 
-    // Insert initial session in SQLite mock_interviews table
-    const result = await dbAsync.run(
-      `INSERT INTO mock_interviews (user_id, target_role, interview_type, difficulty, questions, answers, scores, feedback, final_score, strengths, weaknesses, suggestions, recommended_topics)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        userId,
-        role,
-        type,
-        effectiveDifficulty,
-        JSON.stringify(selectedQuestions),
-        JSON.stringify([]),
-        JSON.stringify([]),
-        JSON.stringify([]),
-        0,
-        JSON.stringify([]),
-        JSON.stringify([]),
-        JSON.stringify([]),
-        JSON.stringify([])
-      ]
+    const safeEffectiveDifficulty = !subStatus.isPremium && effectiveDifficulty === 'Hard'
+      ? 'Medium'
+      : effectiveDifficulty;
+    const sessionToken = crypto.randomUUID();
+
+    await dbAsync.run(
+      `INSERT INTO mock_interview_sessions
+         (session_id, user_id, target_role, interview_type, requested_difficulty, effective_difficulty, is_completed)
+       VALUES (?, ?, ?, ?, ?, ?, 0)`,
+      [sessionToken, userId, role, type, diffInput, safeEffectiveDifficulty]
     );
 
     return res.json({
       success: true,
-      sessionId: result.id,
+      sessionId: sessionToken,
       data: {
-        sessionId: result.id,
+        sessionId: sessionToken,
         targetRole: role,
         interviewType: type,
-        difficulty: effectiveDifficulty,
+        difficulty: safeEffectiveDifficulty,
         questions: selectedQuestions
       }
     });
@@ -124,7 +251,7 @@ router.post('/start', requireAuth, async (req, res) => {
   }
 });
 
-// GET /api/mock-interview/questions fallback support with resume-aware question generation
+// GET /api/mock-interview/questions fallback support (no DB placeholder write)
 router.get('/questions', requireAuth, async (req, res) => {
   try {
     const userId = req.session.userId;
@@ -134,6 +261,36 @@ router.get('/questions', requireAuth, async (req, res) => {
     const type = interviewType || 'Technical';
     const diffInput = difficulty || 'Adaptive';
 
+    // Free plan includes limited mock interview practice (up to 5 completed sessions/30d); Advanced Hard mode or unlimited requires Premium
+    const subStatus = await getUserSubscriptionStatus(userId);
+    if (!subStatus.isPremium) {
+      if (diffInput === 'Hard') {
+        return res.status(403).json({
+          success: false,
+          premiumRequired: true,
+          upgradeUrl: '/premium',
+          priceInr: PREMIUM_PRICE_INR,
+          error: `Advanced Hard AI Mock Interviews require PrepSmart Premium (₹${PREMIUM_PRICE_INR}/month).`
+        });
+      }
+      const recentCountRow = await dbAsync.get(
+        `SELECT COUNT(*) AS cnt
+         FROM mock_interviews
+         WHERE user_id = ? AND (${COMPLETED_MOCK_SQL})
+           AND datetime(created_at) >= datetime('now', '-30 days')`,
+        [userId]
+      );
+      if (Number(recentCountRow?.cnt || 0) >= 5) {
+        return res.status(403).json({
+          success: false,
+          premiumRequired: true,
+          upgradeUrl: '/premium',
+          priceInr: PREMIUM_PRICE_INR,
+          error: `Free plan allows up to 5 completed AI Mock Interviews every 30 days. Upgrade to Premium (₹${PREMIUM_PRICE_INR}/month) for unlimited interviews.`
+        });
+      }
+    }
+
     const { questions: selectedQuestions, effectiveDifficulty } = await generateResumeAwareQuestions(
       userId,
       role,
@@ -142,34 +299,26 @@ router.get('/questions', requireAuth, async (req, res) => {
       QUESTION_BANK
     );
 
-    const result = await dbAsync.run(
-      `INSERT INTO mock_interviews (user_id, target_role, interview_type, difficulty, questions, answers, scores, feedback, final_score, strengths, weaknesses, suggestions, recommended_topics)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        userId,
-        role,
-        type,
-        effectiveDifficulty,
-        JSON.stringify(selectedQuestions),
-        JSON.stringify([]),
-        JSON.stringify([]),
-        JSON.stringify([]),
-        0,
-        JSON.stringify([]),
-        JSON.stringify([]),
-        JSON.stringify([]),
-        JSON.stringify([])
-      ]
+    const safeEffectiveDifficulty = !subStatus.isPremium && effectiveDifficulty === 'Hard'
+      ? 'Medium'
+      : effectiveDifficulty;
+    const sessionToken = crypto.randomUUID();
+
+    await dbAsync.run(
+      `INSERT INTO mock_interview_sessions
+         (session_id, user_id, target_role, interview_type, requested_difficulty, effective_difficulty, is_completed)
+       VALUES (?, ?, ?, ?, ?, ?, 0)`,
+      [sessionToken, userId, role, type, diffInput, safeEffectiveDifficulty]
     );
 
     return res.json({
       success: true,
-      sessionId: result.id,
+      sessionId: sessionToken,
       data: {
-        sessionId: result.id,
+        sessionId: sessionToken,
         targetRole: role,
         interviewType: type,
-        difficulty: effectiveDifficulty,
+        difficulty: safeEffectiveDifficulty,
         questions: selectedQuestions
       }
     });
@@ -182,50 +331,64 @@ router.get('/questions', requireAuth, async (req, res) => {
 
 /**
  * POST /api/mock-interview/evaluate-answer
- * Evaluates individual student answer for Relevance, Accuracy, Technical Knowledge, Communication, & Completeness
+ * Evaluates individual student answer across 5 criteria (Relevance, Technical Correctness,
+ * Concept Understanding, Communication, Completeness) and optionally returns a smart follow-up question.
  */
 router.post('/evaluate-answer', requireAuth, async (req, res) => {
   try {
-    const { targetRole, interviewType, difficulty, questionText, studentAnswer } = req.body;
+    const userId = req.session.userId;
+    const {
+      sessionId,
+      targetRole,
+      interviewType,
+      difficulty,
+      questionText,
+      studentAnswer,
+      askedQuestions = [],
+      requestFollowUp = false
+    } = req.body || {};
 
-    if (!questionText || !studentAnswer) {
-      return res.status(400).json({ success: false, error: 'Question text and student answer are required.' });
+    const access = await assertMockInterviewAccessAndSession(userId, {
+      sessionId,
+      bodyDifficulty: difficulty
+    });
+    if (!access.ok) {
+      return res.status(access.statusCode).json(access.body);
     }
 
-    const answerStr = studentAnswer.trim();
-    if (answerStr.length < 5) {
-      return res.json({
-        success: true,
-        evaluation: {
-          score: 25,
-          relevance: 30,
-          accuracy: 20,
-          communication: 25,
-          completeness: 20,
-          feedback: "Answer is extremely short. Please elaborate with detailed explanations, technical concepts, and practical examples."
-        }
-      });
+    if (!questionText || typeof questionText !== 'string' || !questionText.trim()) {
+      return res.status(400).json({ success: false, error: 'Question text is required.' });
+    }
+    if (!studentAnswer || typeof studentAnswer !== 'string' || !studentAnswer.trim()) {
+      return res.status(400).json({ success: false, error: 'Please speak or type a non-empty answer before submitting.' });
     }
 
-    // Attempt Backend AI API Evaluation via Gemini if API key is present
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (apiKey && apiKey !== 'your_gemini_api_key_here' && !apiKey.startsWith('AIzaSy_demo')) {
-      try {
-        const aiEval = await callGeminiAIEvaluator(apiKey, questionText, answerStr, targetRole, interviewType);
-        if (aiEval) {
-          const enriched = enrichMockAnswerEvaluation(aiEval, questionText, answerStr);
-          return res.json({ success: true, evaluation: enriched });
-        }
-      } catch (err) {
-        console.log('Gemini API call note (using fallback NLP evaluator):', err.message);
-      }
-    }
+    const { evaluation, followUp } = await evaluateMockAnswerWithAI({
+      targetRole: access.session.target_role || targetRole || 'Full Stack Developer',
+      interviewType: access.session.interview_type || interviewType || 'Technical',
+      difficulty: access.session.effective_difficulty || 'Medium',
+      questionText: questionText.trim(),
+      studentAnswer: studentAnswer.trim(),
+      askedQuestions: Array.isArray(askedQuestions) ? askedQuestions : [],
+      requestFollowUp: Boolean(requestFollowUp)
+    });
 
-    // Fallback Intelligent NLP Evaluator
-    const fallbackEval = runFallbackNLPEvaluation(questionText, answerStr, interviewType);
-    const enrichedFallback = enrichMockAnswerEvaluation(fallbackEval, questionText, answerStr);
-    return res.json({ success: true, evaluation: enrichedFallback });
+    const enriched = enrichMockAnswerEvaluation(evaluation, questionText, studentAnswer.trim());
+    enriched.evaluationSource = evaluation.evaluationSource || 'fallback';
+    enriched.score = evaluation.score; // 0..10 sum of rubric category_scores
+    enriched.scoreOutOf10 = evaluation.scoreOutOf10 ?? evaluation.score;
+    enriched.score100 = evaluation.score100 ?? Math.min(100, Math.round(evaluation.score * 10));
+    enriched.category_scores = evaluation.category_scores;
+    enriched.strengths = Array.isArray(evaluation.strengths) ? evaluation.strengths : [];
+    enriched.improvements = Array.isArray(evaluation.improvements) ? evaluation.improvements : [];
+    enriched.improved_sample_answer = evaluation.improved_sample_answer || evaluation.suggestedAnswer || '';
+    enriched.suggestedAnswer = enriched.improved_sample_answer;
 
+    return res.json({
+      success: true,
+      evaluation: enriched,
+      followUp: followUp || null
+    });
   } catch (error) {
     console.error('Evaluate Answer Error:', error);
     return res.status(500).json({ success: false, error: 'Failed to evaluate answer.' });
@@ -239,15 +402,147 @@ router.post('/evaluate-answer', requireAuth, async (req, res) => {
 router.post('/finish', requireAuth, async (req, res) => {
   try {
     const userId = req.session.userId;
-    const { targetRole, interviewType, difficulty, questions, answers, evaluations } = req.body;
+    const {
+      targetRole,
+      interviewType,
+      difficulty,
+      questions,
+      answers,
+      evaluations,
+      interviewMode = 'text',
+      durationSec = 0,
+      audioConsent = false,
+      transcript = []
+    } = req.body;
 
-    if (!questions || !answers || !evaluations || !Array.isArray(questions)) {
+    const access = await assertMockInterviewAccessAndSession(userId, {
+      sessionId: req.body?.sessionId,
+      bodyDifficulty: difficulty
+    });
+    if (!access.ok) {
+      return res.status(access.statusCode).json(access.body);
+    }
+
+    if (!Array.isArray(questions) || questions.length === 0 || !Array.isArray(answers) || !Array.isArray(evaluations)) {
       return res.status(400).json({ success: false, error: 'Invalid interview completion payload.' });
     }
 
-    const scores = evaluations.map(e => e.score || 70);
+    // Privacy guard: reject raw audio payloads when explicit consent was not granted
+    const safeMode = interviewMode === 'voice' ? 'voice' : 'text';
+    const safeConsent = audioConsent === true ? 1 : 0;
+    const safeDuration = Math.max(0, Math.round(Number(durationSec) || 0));
+    const safeTranscript = Array.isArray(transcript)
+      ? transcript.slice(0, 60).map(t => ({
+          role: String(t?.role || 'interviewer').slice(0, 30),
+          text: String(t?.text || '').slice(0, 4000),
+          isFollowUp: Boolean(t?.isFollowUp)
+        }))
+      : [];
+
+    let answeredCount = 0;
+    let skippedCount = 0;
+    let usedGemini = false;
+
+    const normalizedEvaluations = questions.map((_, idx) => {
+      const ans = String(answers[idx] || '').trim();
+      const ev = evaluations[idx];
+      if (!ans || !ev || typeof ev !== 'object') {
+        skippedCount++;
+        return {
+          score: 0,
+          scoreOutOf10: 0,
+          score100: 0,
+          category_scores: { technicalCorrectness: 0, relevance: 0, clarity: 0, completeness: 0 },
+          strengths: [],
+          improvements: ['Provide a spoken or written answer to be evaluated on this question.'],
+          relevance: 0,
+          accuracy: 0,
+          technicalCorrectness: 0,
+          conceptUnderstanding: 0,
+          communication: 0,
+          completeness: 0,
+          skipped: true,
+          evaluationSource: 'fallback',
+          feedback: 'Question was skipped (no response submitted).',
+          improved_sample_answer: '',
+          suggestedAnswer: ''
+        };
+      }
+      answeredCount++;
+      if (ev.evaluationSource === 'gemini') usedGemini = true;
+      const cs = ev.category_scores && typeof ev.category_scores === 'object' ? ev.category_scores : null;
+      const hasTenScale = Boolean(cs || ev.scoreOutOf10 !== undefined || ev.score100 !== undefined);
+      const score10 = cs
+        ? Math.max(0, Math.min(10, Math.round(
+            Number(cs.technicalCorrectness || 0) +
+            Number(cs.relevance || 0) +
+            Number(cs.clarity || 0) +
+            Number(cs.completeness || 0)
+          )))
+        : (hasTenScale
+            ? Math.max(0, Math.min(10, Math.round(Number(ev.scoreOutOf10 ?? ev.score ?? 0))))
+            : Math.max(0, Math.min(10, Math.round(Number(ev.score || 0) / 10))));
+      const boundedScore = hasTenScale
+        ? (Number.isFinite(Number(ev.score100)) ? Math.max(0, Math.min(100, Math.round(Number(ev.score100)))) : score10 * 10)
+        : (Number.isFinite(Number(ev.score)) ? Math.max(0, Math.min(100, Math.round(Number(ev.score)))) : 0);
+
+      const acc = cs
+        ? Math.round((Math.max(0, Math.min(4, Number(cs.technicalCorrectness || 0))) / 4) * 100)
+        : (Number.isFinite(Number(ev.accuracy ?? ev.technicalCorrectness))
+            ? Math.max(0, Math.min(100, Math.round(Number(ev.accuracy ?? ev.technicalCorrectness))))
+            : boundedScore);
+      const concept = Number.isFinite(Number(ev.conceptUnderstanding))
+        ? Math.max(0, Math.min(100, Math.round(Number(ev.conceptUnderstanding))))
+        : acc;
+      const rel = cs
+        ? Math.max(0, Math.min(2, Number(cs.relevance || 0))) * 50
+        : (Number.isFinite(Number(ev.relevance))
+            ? Math.max(0, Math.min(100, Math.round(Number(ev.relevance))))
+            : boundedScore);
+      const comm = cs
+        ? Math.max(0, Math.min(2, Number(cs.clarity || 0))) * 50
+        : (Number.isFinite(Number(ev.communication))
+            ? Math.max(0, Math.min(100, Math.round(Number(ev.communication))))
+            : boundedScore);
+      const comp = cs
+        ? Math.max(0, Math.min(2, Number(cs.completeness || 0))) * 50
+        : (Number.isFinite(Number(ev.completeness))
+            ? Math.max(0, Math.min(100, Math.round(Number(ev.completeness))))
+            : boundedScore);
+      return {
+        ...ev,
+        score: boundedScore,
+        scoreOutOf10: score10,
+        score100: boundedScore,
+        accuracy: acc,
+        technicalCorrectness: acc,
+        conceptUnderstanding: concept,
+        relevance: rel,
+        communication: comm,
+        completeness: comp,
+        skipped: false,
+        evaluationSource: ev.evaluationSource || 'fallback'
+      };
+    });
+
+    if (answeredCount === 0) {
+      return res.status(400).json({ success: false, error: 'Please answer and evaluate at least one question before finishing.' });
+    }
+
+    const scores = normalizedEvaluations.map(e => e.score);
     const sumScores = scores.reduce((a, b) => a + b, 0);
-    const finalScore = Math.round(sumScores / Math.max(1, scores.length));
+    const finalScore = Math.round(sumScores / Math.max(1, questions.length));
+    const avgDim = (key) => Math.round(
+      normalizedEvaluations.reduce((s, e) => s + Number(e[key] || 0), 0) / Math.max(1, questions.length)
+    );
+    const dimensionAverages = {
+      technicalCorrectness: avgDim('technicalCorrectness'),
+      relevance: avgDim('relevance'),
+      conceptUnderstanding: avgDim('conceptUnderstanding'),
+      completeness: avgDim('completeness'),
+      communication: avgDim('communication')
+    };
+    const evaluationSource = usedGemini ? 'gemini' : 'fallback';
 
     // Generate Strengths, Weaknesses, Suggestions, & Recommended Topics
     const strengths = [];
@@ -267,19 +562,26 @@ router.post('/finish', requireAuth, async (req, res) => {
       recommendedTopics.push("Design Patterns", "Database Indexing & Caching", "REST API Security");
     } else {
       strengths.push("Good effort attempting questions across core technical areas.");
-      weaknesses.push("Answers were brief and missing fundamental technical depth.");
+      weaknesses.push("Answers were brief, missing depth, or questions were skipped.");
       suggestions.push("Use the STAR technique (Situation, Task, Action, Result) for structured responses.");
       recommendedTopics.push("Data Structures & Algorithms", "Core Language Fundamentals", "Web Architecture Basics");
     }
 
-    const role = targetRole || 'Full Stack Developer';
-    const type = interviewType || 'Technical';
-    const diff = difficulty || 'Medium';
+    if (skippedCount > 0) {
+      weaknesses.push(`${skippedCount} question(s) were skipped and scored 0.`);
+    }
 
-    let attemptId = req.body.sessionId;
-    let attemptResult;
+    const role = access.session.target_role || targetRole || 'Full Stack Developer';
+    const type = access.session.interview_type || interviewType || 'Technical';
+    const diff = access.session.effective_difficulty || 'Medium';
 
-    if (attemptId) {
+    // Persist completed interview ONLY on /finish (never store abandoned 0% placeholders on /start)
+    const numericSessionId = Number.isInteger(Number(req.body.sessionId)) && Number(req.body.sessionId) > 0
+      ? Number(req.body.sessionId)
+      : null;
+
+    let attemptResult = null;
+    if (numericSessionId) {
       const updateRes = await dbAsync.run(
         `UPDATE mock_interviews SET
            target_role = ?,
@@ -293,7 +595,12 @@ router.post('/finish', requireAuth, async (req, res) => {
            strengths = ?,
            weaknesses = ?,
            suggestions = ?,
-           recommended_topics = ?
+           recommended_topics = ?,
+           interview_mode = ?,
+           duration_sec = ?,
+           audio_consent = ?,
+           transcript_json = ?,
+           concept_scores_json = ?
          WHERE id = ? AND user_id = ?`,
         [
           role,
@@ -302,25 +609,30 @@ router.post('/finish', requireAuth, async (req, res) => {
           JSON.stringify(questions),
           JSON.stringify(answers),
           JSON.stringify(scores),
-          JSON.stringify(evaluations),
+          JSON.stringify(normalizedEvaluations),
           finalScore,
           JSON.stringify(strengths),
           JSON.stringify(weaknesses),
           JSON.stringify(suggestions),
           JSON.stringify(recommendedTopics),
-          attemptId,
+          safeMode,
+          safeDuration,
+          safeConsent,
+          JSON.stringify(safeTranscript),
+          JSON.stringify(dimensionAverages),
+          numericSessionId,
           userId
         ]
       );
       if (updateRes.changes > 0) {
-        attemptResult = { id: attemptId };
+        attemptResult = { id: numericSessionId };
       }
     }
 
     if (!attemptResult) {
       attemptResult = await dbAsync.run(
-        `INSERT INTO mock_interviews (user_id, target_role, interview_type, difficulty, questions, answers, scores, feedback, final_score, strengths, weaknesses, suggestions, recommended_topics)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO mock_interviews (user_id, target_role, interview_type, difficulty, questions, answers, scores, feedback, final_score, strengths, weaknesses, suggestions, recommended_topics, interview_mode, duration_sec, audio_consent, transcript_json, concept_scores_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           userId,
           role,
@@ -329,28 +641,48 @@ router.post('/finish', requireAuth, async (req, res) => {
           JSON.stringify(questions),
           JSON.stringify(answers),
           JSON.stringify(scores),
-          JSON.stringify(evaluations),
+          JSON.stringify(normalizedEvaluations),
           finalScore,
           JSON.stringify(strengths),
           JSON.stringify(weaknesses),
           JSON.stringify(suggestions),
-          JSON.stringify(recommendedTopics)
+          JSON.stringify(recommendedTopics),
+          safeMode,
+          safeDuration,
+          safeConsent,
+          JSON.stringify(safeTranscript),
+          JSON.stringify(dimensionAverages)
         ]
       );
     }
 
+    // Mark verified server session as completed so it cannot be replayed after expiry or limit reached
+    await dbAsync.run(
+      'UPDATE mock_interview_sessions SET is_completed = 1, completed_at = CURRENT_TIMESTAMP WHERE session_id = ? AND user_id = ?',
+      [access.session.session_id, userId]
+    );
+
     // Update user stats in student_stats
     const userStats = await dbAsync.get('SELECT * FROM student_stats WHERE user_id = ?', [userId]);
     if (userStats) {
-      const newHours = Math.round((userStats.practice_hours + 0.8) * 10) / 10;
-      const newInterviews = userStats.interviews_completed + 1;
-      const newTopics = Math.min(12, userStats.topics_mastered + 1);
+      const newHours = Math.round(((userStats.practice_hours || 0) + 0.8) * 10) / 10;
+      const newInterviews = (userStats.interviews_completed || 0) + 1;
       await dbAsync.run(
-        'UPDATE student_stats SET practice_hours = ?, interviews_completed = ?, topics_mastered = ?, last_practice_date = CURRENT_TIMESTAMP WHERE user_id = ?',
-        [newHours, newInterviews, newTopics, userId]
+        'UPDATE student_stats SET practice_hours = ?, interviews_completed = ?, last_practice_date = CURRENT_TIMESTAMP WHERE user_id = ?',
+        [newHours, newInterviews, userId]
       );
     }
 
+    // Sync completed mock interview with student skill profile and Knowledge Tracing
+    updateSkillProfileFromAttempt(userId, role, finalScore, 'mock').catch(e => console.error('Mock skill profile sync error:', e));
+    invalidateIntelligenceCache(userId).catch(() => {});
+
+    const gamification = await processVerifiedActivityReward(userId, {
+      module: 'mock',
+      refId: attemptResult.id,
+      isValid: answeredCount >= 1 && finalScore > 0,
+      scorePct: finalScore
+    }).catch(() => null);
 
     return res.json({
       success: true,
@@ -359,13 +691,21 @@ router.post('/finish', requireAuth, async (req, res) => {
         targetRole: role,
         interviewType: type,
         difficulty: diff,
+        interviewMode: safeMode,
+        durationSec: safeDuration,
+        audioConsent: Boolean(safeConsent),
         finalScore,
+        dimensionAverages,
+        answeredCount,
+        skippedCount,
+        evaluationSource,
         scores,
-        evaluations,
+        evaluations: normalizedEvaluations,
         strengths,
         weaknesses,
         suggestions,
-        recommendedTopics
+        recommendedTopics,
+        gamification
       }
     });
 
@@ -383,7 +723,10 @@ router.get('/history', requireAuth, async (req, res) => {
   try {
     const userId = req.session.userId;
     const interviews = await dbAsync.all(
-      'SELECT id, target_role, interview_type, difficulty, final_score, created_at FROM mock_interviews WHERE user_id = ? ORDER BY created_at DESC LIMIT 10',
+      `SELECT id, target_role, interview_type, difficulty, interview_mode, duration_sec, final_score, created_at
+       FROM mock_interviews
+       WHERE user_id = ? AND ${COMPLETED_MOCK_SQL}
+       ORDER BY created_at DESC LIMIT 12`,
       [userId]
     );
 
@@ -397,134 +740,57 @@ router.get('/history', requireAuth, async (req, res) => {
   }
 });
 
-/**
- * Safe Backend Fallback NLP Evaluator
- */
-function runFallbackNLPEvaluation(question, answer, interviewType) {
-  const words = answer.split(/\s+/).filter(w => w.length > 0);
-  const wordCount = words.length;
+// GET /api/mock-interview/history/:id - Owner-only full transcript & evaluation detail
+router.get('/history/:id', requireAuth, async (req, res) => {
+  try {
+    const userId = req.session.userId;
+    const row = await dbAsync.get(
+      `SELECT * FROM mock_interviews WHERE id = ? AND user_id = ? AND ${COMPLETED_MOCK_SQL}`,
+      [req.params.id, userId]
+    );
+    if (!row) {
+      return res.status(404).json({ success: false, error: 'Mock interview record not found.' });
+    }
+    const safeJson = (s, fb) => { try { return JSON.parse(s || ''); } catch { return fb; } };
+    const questions = safeJson(row.questions, []);
+    const answers = safeJson(row.answers, []);
+    const scores = safeJson(row.scores, []);
+    const evaluations = safeJson(row.feedback, []);
+    const strengths = safeJson(row.strengths, []);
+    const weaknesses = safeJson(row.weaknesses, []);
+    const suggestions = safeJson(row.suggestions, []);
+    const recommendedTopics = safeJson(row.recommended_topics, []);
+    const dimensionAverages = safeJson(row.concept_scores_json, {});
+    const transcript = safeJson(row.transcript_json, []);
 
-  let relevance = 70;
-  let accuracy = 75;
-  let communication = 70;
-  let completeness = 65;
-
-  if (wordCount > 60) {
-    communication += 15;
-    completeness += 20;
-    relevance += 10;
-  } else if (wordCount > 30) {
-    communication += 10;
-    completeness += 10;
-  } else if (wordCount < 15) {
-    communication -= 15;
-    completeness -= 20;
-  }
-
-  // Check for technical keyword presence
-  const techKeywords = ['architecture', 'security', 'database', 'performance', 'api', 'state', 'process', 'async', 'index', 'function', 'class', 'design', 'service'];
-  let keywordMatches = 0;
-  techKeywords.forEach(kw => {
-    if (answer.toLowerCase().includes(kw)) keywordMatches++;
-  });
-
-  if (keywordMatches >= 3) {
-    accuracy += 15;
-    relevance += 10;
-  } else if (keywordMatches >= 1) {
-    accuracy += 5;
-  }
-
-  relevance = Math.min(95, Math.max(35, relevance));
-  accuracy = Math.min(95, Math.max(35, accuracy));
-  communication = Math.min(95, Math.max(35, communication));
-  completeness = Math.min(95, Math.max(35, completeness));
-
-  const overallScore = Math.round((relevance + accuracy + communication + completeness) / 4);
-
-  let feedback = "";
-  if (overallScore >= 85) {
-    feedback = "Excellent response! Clear technical explanation with strong vocabulary and complete structural coverage.";
-  } else if (overallScore >= 70) {
-    feedback = "Good answer. Concepts are clear, but adding concrete real-world implementation examples would make it stronger.";
-  } else {
-    feedback = "Adequate answer. Try to elaborate further on core mechanisms and use domain-specific technical terminology.";
-  }
-
-  return {
-    score: overallScore,
-    relevance,
-    accuracy,
-    communication,
-    completeness,
-    feedback
-  };
-}
-
-/**
- * Helper to call Gemini API securely from Backend
- */
-function callGeminiAIEvaluator(apiKey, question, answer, role, type) {
-  return new Promise((resolve) => {
-    const promptText = `
-You are an expert technical interviewer evaluating a job candidate for the role of '${role}' (${type} Interview).
-Question: "${question}"
-Candidate Answer: "${answer}"
-
-Evaluate the answer and return ONLY a valid JSON object with these exact keys:
-{
-  "score": integer between 0 and 100,
-  "relevance": integer between 0 and 100,
-  "accuracy": integer between 0 and 100,
-  "communication": integer between 0 and 100,
-  "completeness": integer between 0 and 100,
-  "feedback": "a concise 2-sentence feedback string"
-}
-`;
-
-    const postData = JSON.stringify({
-      contents: [{ parts: [{ text: promptText }] }]
+    return res.json({
+      success: true,
+      data: {
+        attemptId: row.id,
+        targetRole: row.target_role,
+        interviewType: row.interview_type,
+        difficulty: row.difficulty,
+        interviewMode: row.interview_mode || 'text',
+        durationSec: row.duration_sec || 0,
+        finalScore: row.final_score,
+        questions,
+        answers,
+        scores,
+        evaluations,
+        strengths,
+        weaknesses,
+        suggestions,
+        recommendedTopics,
+        dimensionAverages,
+        transcript,
+        evaluationSource: evaluations.some(e => e?.evaluationSource === 'gemini') ? 'gemini' : 'fallback',
+        createdAt: row.created_at
+      }
     });
-
-    const options = {
-      hostname: 'generativelanguage.googleapis.com',
-      path: `/v1beta/models/gemini-1.5-flash:generateContent?key=${apiKey}`,
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Content-Length': Buffer.byteLength(postData)
-      },
-      timeout: 4000
-    };
-
-    const req = https.request(options, (res) => {
-      let data = '';
-      res.on('data', chunk => data += chunk);
-      res.on('end', () => {
-        try {
-          const parsed = JSON.parse(data);
-          const rawText = parsed.candidates?.[0]?.content?.parts?.[0]?.text;
-          if (rawText) {
-            const cleanJsonStr = rawText.replace(/```json/g, '').replace(/```/g, '').trim();
-            const evalObj = JSON.parse(cleanJsonStr);
-            return resolve(evalObj);
-          }
-        } catch (e) {
-          return resolve(null);
-        }
-        resolve(null);
-      });
-    });
-
-    req.on('error', () => resolve(null));
-    req.on('timeout', () => {
-      req.destroy();
-      resolve(null);
-    });
-
-    req.write(postData);
-    req.end();
-  });
-}
+  } catch (error) {
+    console.error('Fetch Mock Detail Error:', error);
+    return res.status(500).json({ success: false, error: 'Failed to load interview report.' });
+  }
+});
 
 module.exports = router;

@@ -142,9 +142,10 @@ async function updateSkillProfileFromAttempt(userId, category, percentage, sourc
     const isVerified = percentage >= 80 ? 1 : (existing && existing.verified_by_testing ? 1 : 0);
     const confidence = Math.min(1.0, Math.max(0.5, (existing ? existing.confidence_level : 0.6) + 0.05));
 
+    const isAptitudeCat = /aptitude|reasoning|verbal|data interpretation|general/i.test(category);
     await upsertStudentSkills(userId, [{
       name: category,
-      category: category.includes('Aptitude') || category.includes('Reasoning') || category.includes('Verbal') ? 'Aptitude' : 'Technical',
+      category: isAptitudeCat ? 'Aptitude' : 'Technical',
       proficiency: newProf,
       confidence,
       verified: isVerified
@@ -158,9 +159,123 @@ async function updateSkillProfileFromAttempt(userId, category, percentage, sourc
   }
 }
 
+/**
+ * Analyzes accuracy AND response time to recommend the next aptitude difficulty.
+ * @param {Object} params
+ * @param {string} params.currentDifficulty - 'Easy' | 'Medium' | 'Hard' | 'Adaptive' | 'Mixed'
+ * @param {Array<Object>} params.questionResults
+ * @param {Object} params.questionTimes - { [questionId]: seconds }
+ * @param {number} params.totalTimeSec
+ * @returns {Object}
+ */
+function analyzeAptitudeAdaptiveRecommendation({
+  currentDifficulty = 'Medium',
+  questionResults = [],
+  questionTimes = {},
+  totalTimeSec = 0
+}) {
+  const total = questionResults.length;
+  const correct = questionResults.filter(q => q.isCorrect).length;
+  const accuracy = total > 0 ? Math.round((correct / total) * 100 * 10) / 10 : 0;
+
+  const perQuestionSecs = questionResults.map(q => {
+    const raw = Number(questionTimes?.[q.questionId] ?? questionTimes?.[String(q.questionId)] ?? 0);
+    return Number.isFinite(raw) && raw > 0 ? raw : 0;
+  });
+  const measuredSum = perQuestionSecs.reduce((s, v) => s + v, 0);
+  const effectiveTotalSec = totalTimeSec > 0 ? Math.round(totalTimeSec) : Math.round(measuredSum);
+  const avgTimeSec = total > 0 && effectiveTotalSec > 0
+    ? Math.round((effectiveTotalSec / total) * 10) / 10
+    : 0;
+
+  // Baseline difficulty derived from questions if currentDifficulty is Adaptive/Mixed/All
+  const levels = ['Easy', 'Medium', 'Hard'];
+  let baseDiff = levels.includes(currentDifficulty) ? currentDifficulty : 'Medium';
+  if (!levels.includes(currentDifficulty) && total > 0) {
+    const freq = { Easy: 0, Medium: 0, Hard: 0 };
+    questionResults.forEach(q => {
+      if (levels.includes(q.difficulty)) freq[q.difficulty] += 1;
+    });
+    baseDiff = Object.entries(freq).sort((a, b) => b[1] - a[1])[0]?.[0] || 'Medium';
+  }
+
+  const targetPaceMap = { Easy: 35, Medium: 55, Hard: 75 };
+  const targetPace = targetPaceMap[baseDiff] || 50;
+
+  let paceStatus = 'Not timed';
+  if (avgTimeSec > 0) {
+    if (avgTimeSec <= targetPace * 0.75) paceStatus = 'Fast';
+    else if (avgTimeSec <= targetPace * 1.15) paceStatus = 'Optimal';
+    else paceStatus = 'Slow';
+  }
+
+  let recommendedDifficulty = baseDiff;
+  let adaptiveReason = '';
+
+  const baseIdx = levels.indexOf(baseDiff);
+  if (accuracy >= 80 && (avgTimeSec === 0 || avgTimeSec <= targetPace * 1.15)) {
+    recommendedDifficulty = levels[Math.min(2, baseIdx + 1)];
+    adaptiveReason = baseIdx < 2
+      ? `Strong ${accuracy}% accuracy${avgTimeSec ? ` at ${avgTimeSec}s/question (${paceStatus} pace)` : ''} — ready to step up from ${baseDiff} to ${recommendedDifficulty}.`
+      : `Maintained ${accuracy}% mastery at Hard difficulty${avgTimeSec ? ` (${avgTimeSec}s/question)` : ''}. Keep challenging yourself with Hard & AI-generated sets.`;
+  } else if (accuracy >= 65 && avgTimeSec > targetPace * 1.35) {
+    recommendedDifficulty = baseDiff;
+    adaptiveReason = `Good accuracy (${accuracy}%), but response time averaged ${avgTimeSec}s/question (target ≤ ${targetPace}s). Consolidate speed at ${baseDiff} before escalating.`;
+  } else if (accuracy < 50 || (accuracy < 65 && avgTimeSec > targetPace * 1.4)) {
+    recommendedDifficulty = levels[Math.max(0, baseIdx - 1)];
+    adaptiveReason = baseIdx > 0
+      ? `Accuracy of ${accuracy}%${avgTimeSec ? ` with ${avgTimeSec}s/question` : ''} suggests stepping down to ${recommendedDifficulty} to reinforce fundamentals.`
+      : `Accuracy of ${accuracy}% indicates foundational gaps — focus on Easy drills and Mistake Notebook review before moving up.`;
+  } else {
+    recommendedDifficulty = baseDiff;
+    adaptiveReason = `Steady ${accuracy}% accuracy${avgTimeSec ? ` (${avgTimeSec}s/question)` : ''}. Continue practicing ${baseDiff} sets to push past 80%.`;
+  }
+
+  return {
+    baseDifficulty: baseDiff,
+    recommendedDifficulty,
+    accuracy,
+    totalTimeSec: effectiveTotalSec,
+    avgTimeSec,
+    paceStatus,
+    targetPaceSec: targetPace,
+    adaptiveReason
+  };
+}
+
+/**
+ * Live single-question step difficulty adjustment for Adaptive tests.
+ */
+function stepLiveAdaptiveDifficulty({ currentDifficulty = 'Medium', isCorrect, responseTimeSec = 0 }) {
+  const levels = ['Easy', 'Medium', 'Hard'];
+  const idx = Math.max(0, levels.indexOf(levels.includes(currentDifficulty) ? currentDifficulty : 'Medium'));
+  const sec = Number(responseTimeSec) || 0;
+  const target = { Easy: 35, Medium: 55, Hard: 75 }[levels[idx]];
+
+  let nextIdx = idx;
+  let signal = 'steady';
+  if (isCorrect && (sec === 0 || sec <= target)) {
+    nextIdx = Math.min(2, idx + 1);
+    signal = nextIdx > idx ? 'escalated' : 'peak';
+  } else if (!isCorrect) {
+    nextIdx = Math.max(0, idx - 1);
+    signal = nextIdx < idx ? 'stepped_down' : 'foundation';
+  } else if (isCorrect && sec > target * 1.4) {
+    signal = 'steady_speed_focus';
+  }
+
+  return {
+    previousDifficulty: levels[idx],
+    nextDifficulty: levels[nextIdx],
+    signal
+  };
+}
+
 module.exports = {
   getRecommendedDifficulty,
   pickAdaptiveQuestions,
   updateSkillProfileFromAttempt,
-  scoreToDifficulty
+  scoreToDifficulty,
+  analyzeAptitudeAdaptiveRecommendation,
+  stepLiveAdaptiveDifficulty
 };

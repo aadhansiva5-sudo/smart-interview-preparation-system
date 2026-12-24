@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#2563eb" />
+  <title>Offline — PrepSmart</title>
+  <link rel="icon" type="image/png" href="/icons/icon-192.png" />
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b1120;
+      --surface: #111827;
+      --border: #1e293b;
+      --accent: #2563eb;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --warn: #f59e0b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 1.5rem 1rem;
+      display: flex;
+      justify-content: center;
+      align-items: flex-start;
+    }
+    .wrap {
+      width: 100%;
+      max-width: 720px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 1.75rem;
+    }
+    .badge {
+      display: inline-block;
+      padding: 0.25rem 0.65rem;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      background: rgba(245, 158, 11, 0.15);
+      color: var(--warn);
+      border: 1px solid rgba(245, 158, 11, 0.35);
+    }
+    h1 { margin: 0.75rem 0 0.4rem; font-size: 1.5rem; }
+    p { color: var(--muted); line-height: 1.55; margin: 0.35rem 0 1rem; }
+    .notice {
+      background: rgba(37, 99, 235, 0.1);
+      border: 1px solid rgba(37, 99, 235, 0.3);
+      border-radius: 10px;
+      padding: 0.9rem 1rem;
+      font-size: 0.9rem;
+      margin-bottom: 1.25rem;
+    }
+    .btn-row { display: flex; flex-wrap: wrap; gap: 0.65rem; margin-bottom: 1.25rem; }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 44px;
+      padding: 0.65rem 1.15rem;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: #1e293b;
+      color: var(--text);
+      font-weight: 600;
+      font-size: 0.92rem;
+      cursor: pointer;
+      text-decoration: none;
+    }
+    .btn-primary { background: var(--accent); border-color: var(--accent); }
+    .card {
+      background: #0f172a;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 1rem;
+      margin-top: 0.75rem;
+    }
+    .card h3 { margin: 0 0 0.4rem; font-size: 1rem; }
+    .card ul { margin: 0.4rem 0 0 1.15rem; padding: 0; color: var(--muted); font-size: 0.9rem; line-height: 1.6; }
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <span class="badge">Offline Mode Active</span>
+    <h1>You're currently offline</h1>
+    <p>PrepSmart could not reach the live server right now. Your progress and account data stay safely on the server until you reconnect.</p>
+
+    <div class="notice">
+      <strong>Unavailable offline (requires internet):</strong> Live Gemini AI Coach chat, Login/OTP verification, isolated server code execution, Resume file uploads, and Community posting.
+    </div>
+
+    <div class="btn-row">
+      <button type="button" class="btn btn-primary" onclick="window.location.href='/'">Retry Connection</button>
+    </div>
+
+    <section id="cached-study-section">
+      <h2>Supported Offline Study Resources</h2>
+      <div id="cached-pack-box"></div>
+      <div class="card">
+        <h3>Big-O Complexity &amp; DSA Quick Reference</h3>
+        <ul>
+          <li><strong>Binary Search / Balanced BST:</strong> O(log N) lookup</li>
+          <li><strong>Hash Map / Hash Set average lookup:</strong> O(1) average, O(N) worst</li>
+          <li><strong>Merge Sort / Quick Sort average:</strong> O(N log N) time</li>
+          <li><strong>BFS / DFS Graph Traversal:</strong> O(V + E) time, O(V) space</li>
+        </ul>
+      </div>
+      <div class="card">
+        <h3>Aptitude Formula Quick Sheet</h3>
+        <ul>
+          <li><strong>Speed Conversion:</strong> m/s &times; 18/5 = km/h; km/h &times; 5/18 = m/s</li>
+          <li><strong>Successive % Change:</strong> a + b + (a &times; b) / 100</li>
+          <li><strong>Work &amp; Time Combined:</strong> 1/T = 1/A + 1/B</li>
+          <li><strong>Bayes / Conditional:</strong> P(A|B) = P(A &cap; B) / P(B)</li>
+        </ul>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    (function renderCachedQuestions() {
+      const el = document.getElementById('cached-pack-box');
+      if (!el) return;
+      try {
+        const raw = localStorage.getItem('prepsmart_offline_study_pack_v1');
+        if (!raw) return;
+        const pack = JSON.parse(raw);
+        const cod = Array.isArray(pack.codingProblems) ? pack.codingProblems.slice(0, 4) : [];
+        const tech = Array.isArray(pack.aptitudeSamples) ? pack.aptitudeSamples.slice(0, 3) : [];
+        if (cod.length === 0 && tech.length === 0) return;
+        const esc = (s) => String(s || '').replace(/[&<>"']/g, m => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[m]));
+        let html = '';
+        if (cod.length) {
+          html += '<div class="card"><h3>Recently Viewed Coding Problems (Read-Only Offline)</h3><ul>' +
+            cod.map(c => '<li><strong>' + esc(c.title) + '</strong> (' + esc(c.difficulty) + ' • ' + esc(c.category) + ')</li>').join('') +
+            '</ul></div>';
+        }
+        if (tech.length) {
+          html += '<div class="card"><h3>Saved Aptitude Study Prompts</h3><ul>' +
+            tech.map(q => '<li><strong>[' + esc(q.category) + ']</strong> ' + esc(q.question) + '</li>').join('') +
+            '</ul></div>';
+        }
+        el.innerHTML = html;
+      } catch {}
+    })();
+  </script>
+</body>
+</html>

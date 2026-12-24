@@ -1,425 +1,604 @@
 const express = require('express');
+const router = express.Router();
+const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
-const multer = require('multer');
-const https = require('https');
-const pdfParse = require('pdf-parse');
+const pdfParsePkg = require('pdf-parse');
+const mammoth = require('mammoth');
 const { dbAsync } = require('../db');
 const { requireAuth } = require('../middleware/auth');
+const { requirePremium } = require('../middleware/subscription');
+const { getUserSubscriptionStatus, PREMIUM_PRICE_INR } = require('../services/subscriptionService');
 const { extractSkillsFromText } = require('../services/skillExtractor');
 const { upsertStudentSkills } = require('../services/skillProfileService');
+const { analyzeResumeFull, rematchWithJobDescription } = require('../services/resumeAnalysisService');
+const { invalidateIntelligenceCache } = require('../services/placementIntelligenceService');
+const { processVerifiedActivityReward } = require('../services/gamificationService');
 
-const router = express.Router();
-
-// Ensure secure uploads directory exists (outside public folder)
+// Ensure secure uploads directory exists (outside public folder; never statically served)
 const uploadDir = path.join(__dirname, '..', '..', 'uploads', 'resumes');
 if (!fs.existsSync(uploadDir)) {
   fs.mkdirSync(uploadDir, { recursive: true });
 }
 
-// Multer Storage Configuration
+// Configure Multer storage with strict collision-free filenames (original resume is never overwritten)
 const storage = multer.diskStorage({
-  destination: (req, file, cb) => {
+  destination: function (req, file, cb) {
     cb(null, uploadDir);
   },
-  filename: (req, file, cb) => {
-    const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1E9);
+  filename: function (req, file, cb) {
+    const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1e9);
     const ext = path.extname(file.originalname).toLowerCase();
-    cb(null, `resume-${req.session.userId}-${uniqueSuffix}${ext}`);
+    const prefix = file.fieldname === 'jdFile' ? 'jd-tmp' : 'resume';
+    cb(null, `${prefix}-${req.session.userId}-${uniqueSuffix}${ext}`);
   }
 });
 
-// File Filter & Validation (PDF & DOCX, Max 5MB)
+// Strict file type filter per field
 const fileFilter = (req, file, cb) => {
-  const allowedExtensions = ['.pdf', '.docx'];
   const ext = path.extname(file.originalname).toLowerCase();
-
-  if (allowedExtensions.includes(ext)) {
-    cb(null, true);
-  } else {
-    cb(new Error('Invalid file type. Only PDF (.pdf) and Word (.docx) documents are allowed.'));
+  if (file.fieldname === 'jdFile') {
+    if (ext === '.pdf' || ext === '.docx' || ext === '.txt') {
+      return cb(null, true);
+    }
+    return cb(new Error('Invalid Job Description file format. Only .txt, .pdf, and .docx are supported.'), false);
   }
+
+  if (ext === '.pdf' || ext === '.docx') {
+    return cb(null, true);
+  }
+  return cb(new Error('Invalid resume file format. Only PDF (.pdf) and Word (.docx) files are allowed.'), false);
 };
 
 const upload = multer({
-  storage: storage,
-  fileFilter: fileFilter,
-  limits: { fileSize: 5 * 1024 * 1024 } // 5MB limit
+  storage,
+  limits: { fileSize: 5 * 1024 * 1024 }, // 5MB limit per file
+  fileFilter
 });
 
-// Role-specific Skill Profiles
-const ROLE_SKILL_PROFILES = {
-  'Full Stack Developer': [
-    'JavaScript', 'TypeScript', 'Node.js', 'Express', 'React', 'Vue', 'HTML', 'CSS',
-    'SQL', 'MongoDB', 'REST API', 'Git', 'Docker', 'CI/CD', 'AWS', 'Python'
-  ],
-  'Frontend Engineer': [
-    'JavaScript', 'TypeScript', 'React', 'Vue', 'Angular', 'HTML5', 'CSS3', 'Sass',
-    'Tailwind', 'Webpack', 'Vite', 'Redux', 'REST API', 'GraphQL', 'Jest', 'Git'
-  ],
-  'Backend Engineer': [
-    'Node.js', 'Python', 'Java', 'Go', 'Express', 'Django', 'Spring Boot', 'SQL',
-    'PostgreSQL', 'MongoDB', 'Redis', 'REST API', 'Microservices', 'Docker', 'Kubernetes', 'Kafka'
-  ],
-  'Data Scientist': [
-    'Python', 'R', 'SQL', 'Pandas', 'NumPy', 'Scikit-Learn', 'TensorFlow', 'PyTorch',
-    'Machine Learning', 'Deep Learning', 'Data Visualization', 'Matplotlib', 'Statistics', 'Jupyter'
-  ],
-  'DevOps & Cloud Engineer': [
-    'Docker', 'Kubernetes', 'Terraform', 'AWS', 'Azure', 'GCP', 'Linux', 'Bash',
-    'Python', 'CI/CD', 'Jenkins', 'GitHub Actions', 'Prometheus', 'Grafana', 'Ansible'
-  ],
-  'Product Manager': [
-    'Product Strategy', 'Roadmapping', 'Agile', 'Scrum', 'User Research', 'Data Analytics',
-    'A/B Testing', 'SQL', 'Jira', 'KPIs', 'Customer Discovery', 'Prioritization', 'Wireframing'
-  ]
-};
+const uploadResumeFields = upload.fields([
+  { name: 'resumeFile', maxCount: 1 },
+  { name: 'jdFile', maxCount: 1 }
+]);
 
-/**
- * Extract raw text from PDF or DOCX file
- */
-async function extractTextFromFile(filePath, originalName) {
-  const ext = path.extname(originalName).toLowerCase();
-  const fileBuffer = fs.readFileSync(filePath);
+const uploadJdOnly = upload.single('jdFile');
 
-  if (ext === '.pdf') {
-    try {
-      const data = await pdfParse(fileBuffer);
-      if (data && data.text && data.text.trim().length > 10) {
-        return data.text;
-      }
-    } catch (err) {
-      console.log('PDF parse warning, using fallback buffer parser:', err.message);
-    }
-    // Fallback PDF text extraction
-    return fileBuffer.toString('utf-8').replace(/[^\x20-\x7E\n\r\t]/g, ' ');
-  } else if (ext === '.docx') {
-    try {
-      const result = await mammoth.extractRawText({ buffer: fileBuffer });
-      if (result && result.value && result.value.trim().length > 10) {
-        return result.value;
-      }
-    } catch (err) {
-      console.log('Mammoth parse warning, using fallback buffer parser:', err.message);
-    }
-    // Fallback DOCX text extraction
-    return fileBuffer.toString('utf-8').replace(/[^\x20-\x7E\n\r\t]/g, ' ');
-  }
-
-  return fileBuffer.toString('utf-8');
-}
-
-/**
- * POST /api/resume/analyze
- * Handles resume upload, validates file, extracts text, performs analysis, and stores in SQLite
- */
-router.post('/analyze', requireAuth, (req, res) => {
-  upload.single('resumeFile')(req, res, async (err) => {
-    if (err) {
-      if (err instanceof multer.MulterError) {
-        if (err.code === 'LIMIT_FILE_SIZE') {
-          return res.status(400).json({ success: false, error: 'File size exceeds 5MB limit. Please upload a smaller file.' });
+function handleMulterMiddleware(multerMiddleware) {
+  return (req, res, next) => {
+    multerMiddleware(req, res, (err) => {
+      if (err) {
+        if (err instanceof multer.MulterError) {
+          if (err.code === 'LIMIT_FILE_SIZE') {
+            return res.status(400).json({ success: false, error: 'File size exceeds the 5MB security limit.' });
+          }
+          return res.status(400).json({ success: false, error: `Upload error: ${err.message}` });
         }
+        return res.status(400).json({ success: false, error: err.message || 'Invalid uploaded file.' });
       }
-      return res.status(400).json({ success: false, error: err.message || 'File upload error.' });
-    }
-
-    if (!req.file) {
-      return res.status(400).json({ success: false, error: 'Please select a PDF or DOCX resume file to upload.' });
-    }
-
-    const userId = req.session.userId;
-    const { targetRole } = req.body;
-    const role = targetRole || 'Full Stack Developer';
-    const filePath = req.file.path;
-    const originalName = req.file.originalname;
-    const storedFilename = req.file.filename;
-
-    try {
-      // 1. Extract text from uploaded resume
-      const extractedText = await extractTextFromFile(filePath, originalName);
-
-      // 2. Perform Resume Analysis
-      let analysisResult = null;
-      const apiKey = process.env.GEMINI_API_KEY;
-
-      if (apiKey && apiKey !== 'your_gemini_api_key_here' && !apiKey.startsWith('AIzaSy_demo')) {
-        try {
-          analysisResult = await callGeminiResumeAnalyzer(apiKey, extractedText, role);
-        } catch (aiErr) {
-          console.log('Gemini API resume analysis fallback note:', aiErr.message);
-        }
-      }
-
-      if (!analysisResult) {
-        analysisResult = runFallbackNLPResumeAnalysis(extractedText, role);
-      }
-
-      // Extract canonical structured skills & synchronize with student skill profile
-      const structuredSkills = await extractSkillsFromText(extractedText, role);
-      analysisResult.structuredSkills = structuredSkills;
-      await upsertStudentSkills(userId, structuredSkills, 'resume');
-
-      const score = analysisResult.score || 75;
-      const matchPercentage = analysisResult.matchPercentage || 75;
-
-      // 3. Store Analysis in SQLite Database
-      const result = await dbAsync.run(
-        `INSERT INTO resume_analyses (user_id, filename, stored_filename, target_role, score, match_percentage, analysis_result)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        [
-          userId,
-          originalName,
-          storedFilename,
-          role,
-          score,
-          matchPercentage,
-          JSON.stringify(analysisResult)
-        ]
-      );
-
-      // Update student_stats practice metrics
-      const userStats = await dbAsync.get('SELECT * FROM student_stats WHERE user_id = ?', [userId]);
-      if (userStats) {
-        const newHours = Math.round((userStats.practice_hours + 0.5) * 10) / 10;
-        const newTopics = Math.min(12, userStats.topics_mastered + 1);
-        await dbAsync.run(
-          'UPDATE student_stats SET practice_hours = ?, topics_mastered = ?, last_practice_date = CURRENT_TIMESTAMP WHERE user_id = ?',
-          [newHours, newTopics, userId]
-        );
-      }
-
-      return res.json({
-        success: true,
-        data: {
-          id: result.id,
-          filename: originalName,
-          targetRole: role,
-          score,
-          matchPercentage,
-          analysis: analysisResult,
-          createdAt: new Date()
-        }
-      });
-
-    } catch (error) {
-      console.error('Resume Analysis Error:', error);
-      // Clean up uploaded file if processing failed
-      if (fs.existsSync(filePath)) {
-        fs.unlinkSync(filePath);
-      }
-      return res.status(500).json({ success: false, error: 'Failed to analyze uploaded resume.' });
-    }
-  });
-});
-
-/**
- * GET /api/resume/history
- * Retrieves student's previous resume analyses history
- */
-router.get('/history', requireAuth, async (req, res) => {
-  try {
-    const userId = req.session.userId;
-    const history = await dbAsync.all(
-      `SELECT id, filename, target_role, score, match_percentage, created_at
-       FROM resume_analyses
-       WHERE user_id = ?
-       ORDER BY created_at DESC LIMIT 15`,
-      [userId]
-    );
-
-    return res.json({
-      success: true,
-      history
+      next();
     });
-  } catch (error) {
-    console.error('Fetch Resume History Error:', error);
-    return res.status(500).json({ success: false, error: 'Failed to retrieve resume history.' });
-  }
-});
-
-/**
- * GET /api/resume/history/:id
- * Retrieves detailed result for a specific past resume analysis
- */
-router.get('/history/:id', requireAuth, async (req, res) => {
-  try {
-    const userId = req.session.userId;
-    const record = await dbAsync.get(
-      `SELECT * FROM resume_analyses WHERE id = ? AND user_id = ?`,
-      [req.params.id, userId]
-    );
-
-    if (!record) {
-      return res.status(404).json({ success: false, error: 'Resume analysis record not found.' });
-    }
-
-    return res.json({
-      success: true,
-      data: {
-        id: record.id,
-        filename: record.filename,
-        targetRole: record.target_role,
-        score: record.score,
-        matchPercentage: record.match_percentage,
-        analysis: JSON.parse(record.analysis_result),
-        createdAt: record.created_at
-      }
-    });
-  } catch (error) {
-    console.error('Fetch Resume Detail Error:', error);
-    return res.status(500).json({ success: false, error: 'Failed to load resume details.' });
-  }
-});
-
-/**
- * Intelligent Fallback NLP Resume Analyzer
- */
-function runFallbackNLPResumeAnalysis(text, role) {
-  const targetSkills = ROLE_SKILL_PROFILES[role] || ROLE_SKILL_PROFILES['Full Stack Developer'];
-  const lowerText = text.toLowerCase();
-
-  const detectedSkills = [];
-  const missingSkills = [];
-
-  targetSkills.forEach(skill => {
-    if (lowerText.includes(skill.toLowerCase())) {
-      detectedSkills.push(skill);
-    } else {
-      missingSkills.push(skill);
-    }
-  });
-
-  // Calculate Match Percentage
-  const matchPct = Math.round((detectedSkills.length / Math.max(1, targetSkills.length)) * 100);
-
-  // General Resume Quality Signals
-  const hasEmail = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b/.test(text);
-  const hasPhone = /\b\d{3}[-.\s]?\d{3}[-.\s]?\d{4}\b|\+\d{1,3}/.test(text);
-  const hasEducation = /education|university|degree|bachelor|master|b\.tech|bs|ms/i.test(text);
-  const hasExperience = /experience|projects|internship|work|developed|built|managed/i.test(text);
-
-  let qualityBonus = 0;
-  if (hasEmail) qualityBonus += 5;
-  if (hasPhone) qualityBonus += 5;
-  if (hasEducation) qualityBonus += 10;
-  if (hasExperience) qualityBonus += 10;
-
-  const score = Math.min(98, Math.max(40, Math.round(matchPct * 0.7 + qualityBonus)));
-
-  const strengths = [];
-  const weaknesses = [];
-  const suggestions = [];
-
-  if (detectedSkills.length > 0) {
-    strengths.push(`Identified key relevant domain skills: ${detectedSkills.slice(0, 4).join(', ')}.`);
-  } else {
-    strengths.push("Resume format is readable and structure was parsed successfully.");
-  }
-
-  if (hasExperience) {
-    strengths.push("Includes clear project or professional experience descriptions.");
-  }
-  if (hasEducation) {
-    strengths.push("Educational background and academic credentials are documented.");
-  }
-
-  if (missingSkills.length > 0) {
-    weaknesses.push(`Missing critical target role skills: ${missingSkills.slice(0, 4).join(', ')}.`);
-  }
-  if (!hasPhone || !hasEmail) {
-    weaknesses.push("Contact header missing clear phone number or email address.");
-  }
-  if (text.length < 300) {
-    weaknesses.push("Resume content is short; details regarding technical impact and achievements appear limited.");
-  }
-
-  suggestions.push(`Highlight key skills required for ${role} like ${missingSkills.slice(0, 3).join(', ')}.`);
-  suggestions.push("Use action verbs (e.g., 'Engineered', 'Optimized', 'Architected') and quantify achievements with metrics (e.g., 'improved performance by 30%').");
-  suggestions.push("Tailor your summary section to directly align with the core competencies of a " + role + ".");
-
-  const keywords = [...detectedSkills, ...targetSkills.slice(0, 3)];
-
-  return {
-    score,
-    matchPercentage: matchPct,
-    detectedSkills,
-    missingSkills,
-    strengths,
-    weaknesses,
-    keywords,
-    suggestions
   };
 }
 
 /**
- * Gemini AI API Resume Analyzer Call
+ * Extracts plain text cleanly from .pdf, .docx, or .txt on disk.
  */
-function callGeminiResumeAnalyzer(apiKey, text, role) {
-  return new Promise((resolve) => {
-    const promptText = `
-You are an expert technical recruiter and resume parser analyzing a resume for the target role of '${role}'.
-Resume Content:
-"""
-${text.slice(0, 3500)}
-"""
-
-Analyze this resume against '${role}' and return ONLY a valid JSON object with these exact keys:
-{
-  "score": integer 0-100,
-  "matchPercentage": integer 0-100,
-  "detectedSkills": [array of string skills found in resume],
-  "missingSkills": [array of string important skills for ${role} missing in resume],
-  "strengths": [array of 2-3 string strengths],
-  "weaknesses": [array of 2-3 string weaknesses],
-  "keywords": [array of 4-6 relevant industry keywords],
-  "suggestions": [array of 3 actionable improvement suggestions]
-}
-`;
-
-    const postData = JSON.stringify({
-      contents: [{ parts: [{ text: promptText }] }]
-    });
-
-    const options = {
-      hostname: 'generativelanguage.googleapis.com',
-      path: `/v1beta/models/gemini-1.5-flash:generateContent?key=${apiKey}`,
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Content-Length': Buffer.byteLength(postData)
-      },
-      timeout: 5000
-    };
-
-    const req = https.request(options, (res) => {
-      let data = '';
-      res.on('data', chunk => data += chunk);
-      res.on('end', () => {
-        try {
-          const parsed = JSON.parse(data);
-          const rawText = parsed.candidates?.[0]?.content?.parts?.[0]?.text;
-          if (rawText) {
-            const cleanJsonStr = rawText.replace(/```json/g, '').replace(/```/g, '').trim();
-            const evalObj = JSON.parse(cleanJsonStr);
-            return resolve(evalObj);
-          }
-        } catch (e) {
-          return resolve(null);
+async function extractTextFromFile(filePath, ext) {
+  if (!filePath || !fs.existsSync(filePath)) return '';
+  if (ext === '.txt') {
+    return fs.readFileSync(filePath, 'utf8');
+  }
+  if (ext === '.pdf') {
+    const dataBuffer = fs.readFileSync(filePath);
+    if (typeof pdfParsePkg === 'function') {
+      const pdfData = await pdfParsePkg(dataBuffer);
+      return (pdfData && pdfData.text) ? pdfData.text : '';
+    }
+    if (pdfParsePkg && typeof pdfParsePkg.PDFParse === 'function') {
+      const parser = new pdfParsePkg.PDFParse({ data: dataBuffer });
+      try {
+        const pdfData = await parser.getText();
+        const raw = (pdfData && pdfData.text) ? pdfData.text : '';
+        return raw.replace(/\n--\s*\d+\s+of\s+\d+\s*--\s*/g, '\n').trim();
+      } finally {
+        if (typeof parser.destroy === 'function') {
+          await parser.destroy().catch(() => {});
         }
-        resolve(null);
-      });
-    });
-
-    req.on('error', () => resolve(null));
-    req.on('timeout', () => {
-      req.destroy();
-      resolve(null);
-    });
-
-    req.write(postData);
-    req.end();
-  });
+      }
+    }
+    throw new Error('Unsupported pdf-parse module version');
+  }
+  if (ext === '.docx') {
+    const mammothResult = await mammoth.extractRawText({ path: filePath });
+    return (mammothResult && mammothResult.value) ? mammothResult.value : '';
+  }
+  return '';
 }
+
+function safeUnlinkResumeFile(storedFilename) {
+  if (!storedFilename) return;
+  const safeName = path.basename(String(storedFilename));
+  const fullPath = path.join(uploadDir, safeName);
+  try {
+    if (fs.existsSync(fullPath)) {
+      fs.unlinkSync(fullPath);
+    }
+  } catch (err) {
+    console.warn('Could not delete file:', safeName, err.message);
+  }
+}
+
+function parseJsonSafe(raw, fallback = {}) {
+  if (!raw || typeof raw !== 'string') return fallback;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return fallback;
+  }
+}
+
+function buildTextReport({ filename, targetRole, score, matchPercentage, analysis, createdAt }) {
+  const sr = analysis.structuredResume || {};
+  const ats = analysis.atsAnalysis || {};
+  const lines = [
+    '============================================================',
+    'PREPSMART - ADVANCED RESUME & JOB MATCHING ANALYSIS REPORT',
+    '============================================================',
+    `Document: ${filename}`,
+    `Target Role / Profile: ${targetRole}`,
+    `Analyzed On: ${createdAt ? new Date(createdAt).toISOString() : new Date().toISOString()}`,
+    `Analysis Engine: ${analysis.analysisSource === 'gemini' ? 'Gemini AI + Deterministic ATS Rubric' : 'Deterministic ATS Rubric & Keyword Matcher'}`,
+    '',
+    `OVERALL ATS SCORE: ${score} / 100`,
+    `JOB / ROLE MATCH SCORE: ${matchPercentage}%`,
+    analysis.matchExplanation ? `Match Summary: ${analysis.matchExplanation}` : '',
+    '',
+    '--- 1. ATS CRITERIA BREAKDOWN ---',
+    ...((ats.criteria || []).map(c => `- ${c.label}: ${c.score}/${c.max} (${c.status})`)),
+    ...((ats.missingInformation && ats.missingInformation.length > 0)
+      ? ['', 'Missing ATS Essentials:', ...ats.missingInformation.map(m => `  * ${m}`)]
+      : []),
+    '',
+    '--- 2. PARSED RESUME PROFILE ---',
+    `Name: ${sr.contact?.name || 'Not detected'}`,
+    `Email: ${sr.contact?.email || 'Not detected'} | Phone: ${sr.contact?.phone || 'Not detected'}`,
+    `Links: ${(sr.contact?.links || []).join(', ') || 'None detected'}`,
+    `Education: ${(sr.education || []).join(' | ') || 'None detected'}`,
+    `Technical Skills (${(sr.technicalSkills || []).length}): ${(sr.technicalSkills || []).join(', ') || 'None'}`,
+    `Projects: ${(sr.projects || []).join(' | ') || 'None detected'}`,
+    `Internships: ${(sr.internships || []).join(' | ') || 'None detected'}`,
+    `Certifications: ${(sr.certifications || []).join(' | ') || 'None detected'}`,
+    `Work Experience: ${(sr.workExperience || []).join(' | ') || 'None detected'}`,
+    '',
+    '--- 3. SKILL GAP ANALYSIS ---',
+    `Matching Skills: ${(analysis.matchingSkills || []).join(', ') || 'None'}`,
+    `Partially Matching Skills: ${(analysis.partialSkills || []).map(p => `${p.skill} (via ${p.relatedFound})`).join(', ') || 'None'}`,
+    `Missing Skills: ${(analysis.missingSkills || []).join(', ') || 'None'}`,
+    'Recommended Skills To Learn:',
+    ...((analysis.recommendedToLearn || []).map(r => `  * [${r.priority}] ${r.skill}: ${r.reason}`)),
+    '',
+    '--- 4. AI BULLET REWRITES & PROJECT UPGRADES ---',
+    ...((analysis.bulletRewrites || []).flatMap((b, i) => [
+      `Bullet ${i + 1} Original: ${b.original}`,
+      `Bullet ${i + 1} Improved: ${b.improved}`,
+      `Why: ${b.reason}`,
+      ''
+    ])),
+    ...((analysis.projectSuggestions || []).map(p => `* ${p.project}: ${p.suggestion}`)),
+    '',
+    '--- 5. ACTIONABLE IMPROVEMENT CHECKLIST ---',
+    ...((analysis.improvementChecklist || []).map(item => `[${item.done ? 'x' : ' '}] (${item.priority}) ${item.task}`)),
+    '',
+    'Generated privately by PrepSmart Placement Preparation Platform.'
+  ];
+  return lines.filter(l => l !== undefined).join('\n');
+}
+
+// 1. POST /api/resume/analyze - Upload & parse PDF/DOCX (+ optional pasted/uploaded JD)
+router.post('/analyze', requireAuth, handleMulterMiddleware(uploadResumeFields), async (req, res) => {
+  const resumeFile = req.files?.resumeFile?.[0];
+  const jdFile = req.files?.jdFile?.[0];
+
+  if (!resumeFile) {
+    if (jdFile) safeUnlinkResumeFile(jdFile.filename);
+    return res.status(400).json({ success: false, error: 'Please select a valid PDF or DOCX resume file to upload.' });
+  }
+
+  const userId = req.session.userId;
+  const role = String(req.body?.targetRole || 'Full Stack Developer').trim() || 'Full Stack Developer';
+  let jobDescriptionText = String(req.body?.jobDescription || '').trim();
+
+  const filePath = resumeFile.path;
+  const originalName = resumeFile.originalname;
+  const storedName = resumeFile.filename;
+  const ext = path.extname(originalName).toLowerCase();
+
+  try {
+    // Restrict JD matching via /analyze to active Premium users while keeping basic resume analysis Free
+    if (jdFile || jobDescriptionText.length > 0) {
+      const subStatus = await getUserSubscriptionStatus(userId);
+      if (!subStatus.isPremium) {
+        safeUnlinkResumeFile(storedName);
+        if (jdFile) safeUnlinkResumeFile(jdFile.filename);
+        return res.status(403).json({
+          success: false,
+          premiumRequired: true,
+          upgradeUrl: '/premium',
+          planRequired: 'Premium',
+          priceInr: PREMIUM_PRICE_INR,
+          currentPlan: subStatus.planName,
+          subscriptionStatus: subStatus.status,
+          error: `Detailed AI Resume & Job Description Matching requires PrepSmart Premium (₹${PREMIUM_PRICE_INR}/month). Upgrade to PrepSmart Premium to unlock.`
+        });
+      }
+    }
+
+    // Extract uploaded JD file text if provided (merged with any pasted JD text)
+    if (jdFile) {
+      const jdExt = path.extname(jdFile.originalname).toLowerCase();
+      const jdFileText = await extractTextFromFile(jdFile.path, jdExt);
+      if (jdFileText && jdFileText.trim()) {
+        jobDescriptionText = jobDescriptionText
+          ? `${jobDescriptionText}\n${jdFileText.trim()}`
+          : jdFileText.trim();
+      }
+    }
+
+    let extractedText = '';
+    try {
+      extractedText = await extractTextFromFile(filePath, ext);
+    } catch (parseErr) {
+      console.error('Resume document parse error:', parseErr);
+      safeUnlinkResumeFile(storedName);
+      return res.status(400).json({
+        success: false,
+        error: 'Could not read text from the uploaded file. Ensure it is a valid, unencrypted PDF or DOCX document.'
+      });
+    }
+
+    if (!extractedText || extractedText.trim().length < 20) {
+      safeUnlinkResumeFile(storedName);
+      return res.status(400).json({
+        success: false,
+        error: 'Could not extract sufficient readable text from this file. Please upload a text-based PDF or DOCX.'
+      });
+    }
+
+    // Run structured extraction, ATS evaluation, JD matching, and Gemini/fallback enhancement
+    const preExtractedSkills = await extractSkillsFromText(extractedText, {
+      useAI: Boolean(process.env.GEMINI_API_KEY)
+    });
+
+    const output = await analyzeResumeFull({
+      rawText: extractedText,
+      targetRole: role,
+      jobDescriptionText,
+      preExtractedSkills
+    });
+
+    const checklistState = {};
+    (output.analysis.improvementChecklist || []).forEach(item => {
+      checklistState[item.id] = Boolean(item.done);
+    });
+
+    // Save record in database cleanly (original uploaded file remains untouched on disk)
+    const result = await dbAsync.run(
+      `INSERT INTO resume_analyses
+         (user_id, filename, stored_filename, target_role, score, match_percentage, analysis_result, job_description, extracted_text, checklist_state)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        userId,
+        originalName,
+        storedName,
+        role,
+        output.score,
+        output.matchPercentage,
+        JSON.stringify(output.analysis),
+        jobDescriptionText.slice(0, 8000),
+        extractedText.slice(0, 25000),
+        JSON.stringify(checklistState)
+      ]
+    );
+
+    // Sync detected skills to persistent student skill profile for AI Coach & Progress integration
+    await upsertStudentSkills(userId, preExtractedSkills, 'resume');
+    invalidateIntelligenceCache(userId).catch(() => {});
+
+    const gamification = await processVerifiedActivityReward(userId, {
+      module: 'resume',
+      refId: result.id,
+      isValid: Boolean(extractedText && extractedText.trim().length >= 20),
+      scorePct: output.score
+    }).catch(() => null);
+
+    return res.json({
+      success: true,
+      data: {
+        id: result.id,
+        filename: originalName,
+        targetRole: role,
+        score: output.score,
+        matchPercentage: output.matchPercentage,
+        analysisSource: output.analysisSource,
+        hasJobDescription: output.analysis.hasJobDescription,
+        checklistState,
+        analysis: output.analysis,
+        createdAt: new Date(),
+        gamification
+      }
+    });
+  } catch (err) {
+    console.error('Error analyzing resume:', err);
+    safeUnlinkResumeFile(storedName);
+    return res.status(500).json({ success: false, error: 'Internal server error while processing resume analysis.' });
+  } finally {
+    if (jdFile) safeUnlinkResumeFile(jdFile.filename);
+  }
+});
+
+// 2. POST /api/resume/match-jd - Match an existing uploaded resume against a pasted/uploaded Job Description
+router.post('/match-jd', requireAuth, requirePremium('Detailed AI Resume & Job Description Matching'), handleMulterMiddleware(uploadJdOnly), async (req, res) => {
+  const userId = req.session.userId;
+  const jdFile = req.file;
+
+  try {
+    const resumeId = Number(req.body?.resumeId);
+    if (!resumeId || Number.isNaN(resumeId)) {
+      return res.status(400).json({ success: false, error: 'Valid resumeId is required.' });
+    }
+
+    const row = await dbAsync.get(
+      'SELECT * FROM resume_analyses WHERE id = ? AND user_id = ?',
+      [resumeId, userId]
+    );
+    if (!row) {
+      return res.status(404).json({ success: false, error: 'Resume record not found or unauthorized.' });
+    }
+
+    let jobDescriptionText = String(req.body?.jobDescription || '').trim();
+    if (jdFile) {
+      const jdExt = path.extname(jdFile.originalname).toLowerCase();
+      const jdFileText = await extractTextFromFile(jdFile.path, jdExt);
+      if (jdFileText && jdFileText.trim()) {
+        jobDescriptionText = jobDescriptionText
+          ? `${jobDescriptionText}\n${jdFileText.trim()}`
+          : jdFileText.trim();
+      }
+    }
+
+    const targetRole = String(req.body?.targetRole || row.target_role || 'Full Stack Developer').trim();
+
+    if (jobDescriptionText.length < 20 && targetRole === row.target_role) {
+      return res.status(400).json({
+        success: false,
+        error: 'Please paste a job description (at least 20 characters) or upload a JD file to compare against.'
+      });
+    }
+
+    // Re-use stored extracted text or extract read-only from stored uploaded file without modifying original file
+    let rawText = row.extracted_text || '';
+    if (!rawText && row.stored_filename) {
+      const safePath = path.join(uploadDir, path.basename(row.stored_filename));
+      const ext = path.extname(row.filename).toLowerCase();
+      rawText = await extractTextFromFile(safePath, ext);
+    }
+
+    if (!rawText) {
+      return res.status(400).json({ success: false, error: 'Original resume text is unavailable for re-matching.' });
+    }
+
+    const output = await rematchWithJobDescription({
+      rawText,
+      targetRole,
+      jobDescriptionText
+    });
+
+    const checklistState = {};
+    (output.analysis.improvementChecklist || []).forEach(item => {
+      checklistState[item.id] = Boolean(item.done);
+    });
+
+    await dbAsync.run(
+      `UPDATE resume_analyses
+       SET target_role = ?, score = ?, match_percentage = ?, analysis_result = ?, job_description = ?, checklist_state = ?
+       WHERE id = ? AND user_id = ?`,
+      [
+        targetRole,
+        output.score,
+        output.matchPercentage,
+        JSON.stringify(output.analysis),
+        jobDescriptionText.slice(0, 8000),
+        JSON.stringify(checklistState),
+        resumeId,
+        userId
+      ]
+    );
+    invalidateIntelligenceCache(userId).catch(() => {});
+
+    return res.json({
+      success: true,
+      data: {
+        id: row.id,
+        filename: row.filename,
+        targetRole,
+        score: output.score,
+        matchPercentage: output.matchPercentage,
+        analysisSource: output.analysisSource,
+        hasJobDescription: output.analysis.hasJobDescription,
+        checklistState,
+        analysis: output.analysis,
+        createdAt: row.created_at
+      }
+    });
+  } catch (err) {
+    console.error('Error matching JD to resume:', err);
+    return res.status(500).json({ success: false, error: 'Failed to compare resume with job description.' });
+  } finally {
+    if (jdFile) safeUnlinkResumeFile(jdFile.filename);
+  }
+});
+
+// 3. GET /api/resume/history - Fetch user's past uploaded resumes & scores (owner-only, no internal paths)
+router.get('/history', requireAuth, async (req, res) => {
+  const userId = req.session.userId;
+  try {
+    const history = await dbAsync.all(
+      `SELECT id, filename, target_role, score, match_percentage,
+              CASE WHEN length(trim(coalesce(job_description, ''))) >= 20 THEN 1 ELSE 0 END AS has_job_description,
+              created_at
+       FROM resume_analyses
+       WHERE user_id = ?
+       ORDER BY created_at DESC`,
+      [userId]
+    );
+    res.json({ success: true, history });
+  } catch (err) {
+    console.error('Error fetching resume history:', err);
+    res.status(500).json({ success: false, error: 'Failed to load resume history' });
+  }
+});
+
+// 4. GET /api/resume/history/:id - Fetch detailed analysis report for specific historical resume (owner-only)
+router.get('/history/:id', requireAuth, async (req, res) => {
+  const userId = req.session.userId;
+  const { id } = req.params;
+  try {
+    const item = await dbAsync.get(
+      `SELECT id, filename, target_role, score, match_percentage, analysis_result, checklist_state, job_description, created_at
+       FROM resume_analyses
+       WHERE id = ? AND user_id = ?`,
+      [id, userId]
+    );
+    if (!item) {
+      return res.status(404).json({ success: false, error: 'Resume analysis record not found' });
+    }
+    const parsed = parseJsonSafe(item.analysis_result, {});
+    const checklistState = parseJsonSafe(item.checklist_state, {});
+    res.json({
+      success: true,
+      data: {
+        id: item.id,
+        filename: item.filename,
+        targetRole: item.target_role,
+        score: item.score,
+        matchPercentage: item.match_percentage,
+        analysisSource: parsed.analysisSource || 'fallback',
+        hasJobDescription: Boolean(item.job_description && item.job_description.trim().length >= 20),
+        jobDescription: item.job_description || '',
+        checklistState,
+        analysis: parsed,
+        createdAt: item.created_at
+      }
+    });
+  } catch (err) {
+    console.error('Error fetching resume detail:', err);
+    res.status(500).json({ success: false, error: 'Failed to load resume details' });
+  }
+});
+
+// 5. PATCH /api/resume/history/:id/checklist - Persist improvement checklist progress (owner-only)
+router.patch('/history/:id/checklist', requireAuth, async (req, res) => {
+  const userId = req.session.userId;
+  const { id } = req.params;
+  const { checklistState } = req.body || {};
+
+  if (!checklistState || typeof checklistState !== 'object' || Array.isArray(checklistState)) {
+    return res.status(400).json({ success: false, error: 'Invalid checklistState payload.' });
+  }
+
+  try {
+    const cleanState = {};
+    Object.entries(checklistState).slice(0, 30).forEach(([k, v]) => {
+      cleanState[String(k).slice(0, 60)] = Boolean(v);
+    });
+
+    const upd = await dbAsync.run(
+      'UPDATE resume_analyses SET checklist_state = ? WHERE id = ? AND user_id = ?',
+      [JSON.stringify(cleanState), id, userId]
+    );
+    if (!upd || upd.changes === 0) {
+      return res.status(404).json({ success: false, error: 'Resume analysis record not found' });
+    }
+
+    return res.json({ success: true, checklistState: cleanState });
+  } catch (err) {
+    console.error('Error updating resume checklist:', err);
+    return res.status(500).json({ success: false, error: 'Failed to update checklist state' });
+  }
+});
+
+// 6. GET /api/resume/history/:id/report - Download structured analysis report (owner-only)
+router.get('/history/:id/report', requireAuth, requirePremium('Downloadable AI Resume Performance Report'), async (req, res) => {
+  const userId = req.session.userId;
+  const { id } = req.params;
+  const format = String(req.query.format || 'txt').toLowerCase();
+
+  try {
+    const item = await dbAsync.get(
+      `SELECT id, filename, target_role, score, match_percentage, analysis_result, created_at
+       FROM resume_analyses
+       WHERE id = ? AND user_id = ?`,
+      [id, userId]
+    );
+    if (!item) {
+      return res.status(404).json({ success: false, error: 'Resume analysis record not found' });
+    }
+
+    const analysis = parseJsonSafe(item.analysis_result, {});
+    const safeSlug = String(item.filename || 'resume').replace(/[^a-zA-Z0-9._-]/g, '_').replace(/\.(pdf|docx)$/i, '');
+
+    if (format === 'json') {
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="${safeSlug}-analysis-report.json"`);
+      return res.send(JSON.stringify({
+        filename: item.filename,
+        targetRole: item.target_role,
+        score: item.score,
+        matchPercentage: item.match_percentage,
+        createdAt: item.created_at,
+        analysis
+      }, null, 2));
+    }
+
+    const txt = buildTextReport({
+      filename: item.filename,
+      targetRole: item.target_role,
+      score: item.score,
+      matchPercentage: item.match_percentage,
+      analysis,
+      createdAt: item.created_at
+    });
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${safeSlug}-analysis-report.txt"`);
+    return res.send(txt);
+  } catch (err) {
+    console.error('Error exporting resume report:', err);
+    return res.status(500).json({ success: false, error: 'Failed to generate analysis report.' });
+  }
+});
+
+// 7. DELETE /api/resume/history/:id - Delete resume analysis and original stored file (owner-only)
+router.delete('/history/:id', requireAuth, async (req, res) => {
+  const userId = req.session.userId;
+  const { id } = req.params;
+
+  try {
+    const existing = await dbAsync.get(
+      'SELECT id, stored_filename FROM resume_analyses WHERE id = ? AND user_id = ?',
+      [id, userId]
+    );
+    if (!existing) {
+      return res.status(404).json({ success: false, error: 'Resume analysis record not found or unauthorized' });
+    }
+
+    await dbAsync.run('DELETE FROM resume_analyses WHERE id = ? AND user_id = ?', [id, userId]);
+    safeUnlinkResumeFile(existing.stored_filename);
+
+    return res.json({ success: true, deletedId: existing.id });
+  } catch (err) {
+    console.error('Error deleting resume record:', err);
+    return res.status(500).json({ success: false, error: 'Failed to delete resume record' });
+  }
+});
 
 module.exports = router;

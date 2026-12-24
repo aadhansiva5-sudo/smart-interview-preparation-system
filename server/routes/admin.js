@@ -1,6 +1,7 @@
 const express = require('express');
 const { dbAsync } = require('../db');
 const { requireAuth, requireAdmin } = require('../middleware/auth');
+const { getAdminSubscriptionMetrics } = require('../services/subscriptionService');
 
 const router = express.Router();
 
@@ -53,6 +54,22 @@ router.get('/stats', async (req, res) => {
       avgPerformance = Math.round(scores.reduce((a, b) => a + b, 0) / scores.length);
     }
 
+    const subMetrics = await getAdminSubscriptionMetrics(15).catch(() => ({
+      summary: {
+        totalPremiumUsers: 0,
+        activeSubscriptions: 0,
+        expiredSubscriptions: 0,
+        cancelledPayments: 0,
+        failedPayments: 0,
+        demoSuccessCount: 0,
+        demoTotalInr: 0,
+        testSuccessCount: 0,
+        testTotalInr: 0,
+        realSuccessCount: 0,
+        realTotalInr: 0
+      }
+    }));
+
     return res.json({
       success: true,
       stats: {
@@ -62,7 +79,18 @@ router.get('/stats', async (req, res) => {
         codingAttempts,
         technicalAttempts,
         mockAttempts,
-        avgPerformance
+        avgPerformance,
+        totalPremiumUsers: subMetrics.summary.totalPremiumUsers,
+        activeSubscriptions: subMetrics.summary.activeSubscriptions,
+        expiredSubscriptions: subMetrics.summary.expiredSubscriptions,
+        cancelledPayments: subMetrics.summary.cancelledPayments,
+        failedPayments: subMetrics.summary.failedPayments,
+        demoSuccessCount: subMetrics.summary.demoSuccessCount,
+        demoTotalInr: subMetrics.summary.demoTotalInr,
+        testSuccessCount: subMetrics.summary.testSuccessCount,
+        testTotalInr: subMetrics.summary.testTotalInr,
+        realSuccessCount: subMetrics.summary.realSuccessCount,
+        realTotalInr: subMetrics.summary.realTotalInr
       }
     });
 
@@ -411,6 +439,24 @@ router.get('/sessions', async (req, res) => {
   } catch (error) {
     console.error('Admin Sessions Error:', error);
     return res.status(500).json({ success: false, error: 'Failed to fetch session monitoring feed.' });
+  }
+});
+
+/**
+ * GET /api/admin/subscriptions
+ * Premium subscription analytics & Demo payment transaction ledger
+ */
+router.get('/subscriptions', async (req, res) => {
+  try {
+    const data = await getAdminSubscriptionMetrics(req.query.limit || 50);
+    return res.json({
+      success: true,
+      demoMode: true,
+      ...data
+    });
+  } catch (error) {
+    console.error('Admin Subscriptions Error:', error);
+    return res.status(500).json({ success: false, error: 'Failed to fetch subscription records.' });
   }
 });
 
