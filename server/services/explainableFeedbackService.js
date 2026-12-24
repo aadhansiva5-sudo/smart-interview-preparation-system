@@ -115,33 +115,64 @@ async function generateCodingHint(question, userCode = '', hintLevel = 1) {
  * @param {Array<Object>} pastAttempts 
  * @returns {Object}
  */
-function generateAptitudeFeedback(questionResults, pastAttempts = []) {
+function generateAptitudeFeedback(questionResults, pastAttempts = [], questionTimes = {}) {
   if (!isExplainableFeedbackEnabled()) return null;
 
   const weakCategoriesMap = {};
+  const topicPerfMap = {};
+
   questionResults.forEach(q => {
-    if (!q.isCorrect) {
-      const cat = q.category || 'General';
+    const cat = q.category || 'General Aptitude';
+    const subTopic = q.topic && q.topic !== 'General' ? q.topic : cat;
+    const key = `${cat}::${subTopic}`;
+    if (!topicPerfMap[key]) {
+      topicPerfMap[key] = {
+        category: cat,
+        topic: subTopic,
+        total: 0,
+        correct: 0,
+        wrong: 0,
+        totalTimeSec: 0
+      };
+    }
+    topicPerfMap[key].total += 1;
+    const tSec = Number(questionTimes?.[q.questionId] ?? questionTimes?.[String(q.questionId)] ?? 0);
+    if (Number.isFinite(tSec) && tSec > 0) topicPerfMap[key].totalTimeSec += tSec;
+
+    if (q.isCorrect) {
+      topicPerfMap[key].correct += 1;
+    } else {
+      topicPerfMap[key].wrong += 1;
       weakCategoriesMap[cat] = (weakCategoriesMap[cat] || 0) + 1;
     }
   });
 
+  const topicBreakdown = Object.values(topicPerfMap).map(item => ({
+    ...item,
+    accuracy: item.total > 0 ? Math.round((item.correct / item.total) * 100) : 0,
+    avgTimeSec: item.total > 0 && item.totalTimeSec > 0
+      ? Math.round((item.totalTimeSec / item.total) * 10) / 10
+      : 0
+  })).sort((a, b) => a.accuracy - b.accuracy);
+
   const weakTopics = Object.keys(weakCategoriesMap);
+  const weakSubTopics = topicBreakdown.filter(t => t.accuracy < 70).map(t => `${t.topic} (${t.accuracy}%)`);
 
   let overallSummary = "";
   const wrongCount = questionResults.filter(q => !q.isCorrect).length;
 
   if (wrongCount === 0) {
-    overallSummary = "Perfect score! Outstanding mastery of quantitative, logical, and verbal concepts.";
-  } else if (wrongCount <= 3) {
-    overallSummary = `Great attempt! You correctly answered ${questionResults.length - wrongCount} out of ${questionResults.length} questions. Review the step-by-step solutions for the missed questions.`;
+    overallSummary = "Perfect score! Outstanding mastery across every topic tested.";
+  } else if (wrongCount <= 2) {
+    overallSummary = `Strong attempt! You answered ${questionResults.length - wrongCount} of ${questionResults.length} correctly. Review your missed item(s) in the Mistake Notebook.`;
   } else {
-    overallSummary = `You missed ${wrongCount} questions. Focus your study on: ${weakTopics.join(', ') || 'Core Aptitude Topics'}.`;
+    overallSummary = `You missed ${wrongCount} questions. Focus revision on: ${weakSubTopics.slice(0, 3).join(', ') || weakTopics.join(', ') || 'Core Aptitude Concepts'}.`;
   }
 
   return {
     overallSummary,
     weakTopics,
+    topicBreakdown,
     explanations: questionResults.map(q => ({
       questionId: q.questionId,
       isCorrect: q.isCorrect,
@@ -206,10 +237,10 @@ function generateTechnicalFeedback(questionResults) {
 function enrichMockAnswerEvaluation(evalObj, questionText, studentAnswer) {
   if (!evalObj) return evalObj;
 
-  const rel = evalObj.relevance || 70;
-  const acc = evalObj.accuracy || 70;
-  const comm = evalObj.communication || 70;
-  const comp = evalObj.completeness || 70;
+  const rel = Number.isFinite(Number(evalObj.relevance)) ? Number(evalObj.relevance) : 0;
+  const acc = Number.isFinite(Number(evalObj.accuracy)) ? Number(evalObj.accuracy) : 0;
+  const comm = Number.isFinite(Number(evalObj.communication)) ? Number(evalObj.communication) : 0;
+  const comp = Number.isFinite(Number(evalObj.completeness)) ? Number(evalObj.completeness) : 0;
 
   const rubricBreakdown = {
     relevance: {

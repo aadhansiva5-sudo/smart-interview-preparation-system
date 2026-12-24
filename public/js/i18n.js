@@ -1,4 +1,4 @@
-﻿/**
+/**
  * i18n.js — PrepSmart Translation System
  * Uses data-i18n attributes for efficient DOM translation.
  * Falls back to English for any missing key.
@@ -8,7 +8,7 @@ window.I18N = (function () {
     en: {
       nav_dashboard: 'Dashboard', nav_aptitude: 'Aptitude Practice', nav_coding: 'Coding Practice',
       nav_technical: 'Technical Interview', nav_mock: 'AI Mock Interview', nav_resume: 'Resume Analyzer',
-      nav_progress: 'My Progress', nav_admin: 'Admin Panel', nav_login: 'Log In', nav_register: 'Get Started Free',
+      nav_progress: 'My Progress', nav_ai_coach: 'AI Placement Coach', nav_settings: 'Settings', nav_admin: 'Admin Panel', nav_login: 'Log In', nav_register: 'Get Started Free',
       login_title: 'Welcome Back', login_subtitle: 'Sign in to continue your preparation',
       login_email: 'Email Address', login_password: 'Password', login_btn: 'Sign In',
       register_title: 'Create Your Account', register_name: 'Full Name',

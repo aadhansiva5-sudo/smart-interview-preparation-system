@@ -1,6 +1,7 @@
 const { dbAsync } = require('../db');
 const { getStudentSkillProfile } = require('./skillProfileService');
 const { getRecommendedDifficulty } = require('./adaptiveEngineService');
+const { COMPLETED_MOCK_SQL } = require('./readinessService');
 
 /**
  * Feature flag checker
@@ -57,7 +58,7 @@ async function generatePersonalizedRecommendations(userId) {
       ? Math.round(techRow.avg_score) : null;
 
     const mockRow = await dbAsync.get(
-      `SELECT AVG(final_score) as avg_score, COUNT(*) as count FROM mock_interviews WHERE user_id = ?`,
+      `SELECT AVG(final_score) as avg_score, COUNT(*) as count FROM mock_interviews WHERE user_id = ? AND ${COMPLETED_MOCK_SQL}`,
       [userId]
     );
     const mockScore = (mockRow && mockRow.count > 0 && mockRow.avg_score !== null)

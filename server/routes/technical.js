@@ -3,6 +3,8 @@ const { dbAsync } = require('../db');
 const { requireAuth } = require('../middleware/auth');
 const { getRecommendedDifficulty, pickAdaptiveQuestions, updateSkillProfileFromAttempt } = require('../services/adaptiveEngineService');
 const { generateTechnicalFeedback } = require('../services/explainableFeedbackService');
+const { invalidateIntelligenceCache } = require('../services/placementIntelligenceService');
+const { processVerifiedActivityReward } = require('../services/gamificationService');
 
 const router = express.Router();
 
@@ -29,7 +31,7 @@ router.get('/questions', requireAuth, async (req, res) => {
       targetDifficulty = difficulty;
     }
 
-    let sql = 'SELECT id, question, option_a, option_b, option_c, option_d, answer, explanation, category, difficulty FROM technical_questions';
+    let sql = 'SELECT id, question, option_a, option_b, option_c, option_d, category, difficulty FROM technical_questions';
     const params = [];
     const conditions = [];
 
@@ -71,39 +73,106 @@ router.get('/questions', requireAuth, async (req, res) => {
 });
 
 /**
+ * POST /api/technical/check-answer
+ * Verifies a single submitted technical option against SQLite and reveals answer/explanation.
+ */
+router.post('/check-answer', requireAuth, async (req, res) => {
+  try {
+    const questionId = parseInt(req.body?.questionId, 10);
+    const rawOption = typeof req.body?.selectedOption === 'string' ? req.body.selectedOption.trim().toLowerCase() : '';
+    const validOptions = ['option_a', 'option_b', 'option_c', 'option_d'];
+
+    if (Number.isNaN(questionId) || !validOptions.includes(rawOption)) {
+      return res.status(400).json({ success: false, error: 'Valid questionId and selectedOption are required.' });
+    }
+
+    const q = await dbAsync.get(
+      'SELECT id, answer, explanation FROM technical_questions WHERE id = ?',
+      [questionId]
+    );
+    if (!q) {
+      return res.status(404).json({ success: false, error: 'Technical question not found.' });
+    }
+
+    const isCorrect = rawOption === String(q.answer || '').toLowerCase();
+    return res.json({
+      success: true,
+      data: {
+        questionId: q.id,
+        selectedOption: rawOption,
+        correctAnswer: q.answer,
+        isCorrect,
+        explanation: q.explanation || 'No explanation available.'
+      }
+    });
+  } catch (error) {
+    console.error('Check Technical Answer Error:', error);
+    return res.status(500).json({ success: false, error: 'Failed to check technical answer.' });
+  }
+});
+
+/**
  * POST /api/technical/submit
  * Submits technical practice answers, evaluates score against SQLite, persists attempt, and returns breakdown with explanations.
  */
 router.post('/submit', requireAuth, async (req, res) => {
   try {
     const userId = req.session.userId;
-    const { category, difficulty, answers } = req.body;
+    const { category, difficulty, answers, questionIds: submittedQuestionIds } = req.body;
 
-    if (!answers || typeof answers !== 'object') {
+    const answersMap = (answers && typeof answers === 'object' && !Array.isArray(answers)) ? answers : {};
+    if (!answers && !Array.isArray(submittedQuestionIds)) {
       return res.status(400).json({ success: false, error: 'Invalid answers payload.' });
     }
 
-    const questionIds = Object.keys(answers).map(id => parseInt(id, 10)).filter(id => !isNaN(id));
+    const idOrder = [];
+    const seenIds = new Set();
+    if (Array.isArray(submittedQuestionIds)) {
+      submittedQuestionIds.forEach(rawId => {
+        const parsed = parseInt(rawId, 10);
+        if (!Number.isNaN(parsed) && !seenIds.has(parsed)) {
+          seenIds.add(parsed);
+          idOrder.push(parsed);
+        }
+      });
+    }
+    Object.keys(answersMap).forEach(rawId => {
+      const parsed = parseInt(rawId, 10);
+      if (!Number.isNaN(parsed) && !seenIds.has(parsed)) {
+        seenIds.add(parsed);
+        idOrder.push(parsed);
+      }
+    });
 
-    if (questionIds.length === 0) {
+    if (idOrder.length === 0) {
       return res.status(400).json({ success: false, error: 'No valid questions submitted.' });
     }
 
-    const placeholders = questionIds.map(() => '?').join(',');
-    const dbQuestions = await dbAsync.all(
+    const placeholders = idOrder.map(() => '?').join(',');
+    const fetchedQuestions = await dbAsync.all(
       `SELECT * FROM technical_questions WHERE id IN (${placeholders})`,
-      questionIds
+      idOrder
     );
 
+    if (fetchedQuestions.length === 0) {
+      return res.status(400).json({ success: false, error: 'No matching technical questions found.' });
+    }
+
+    const byId = new Map(fetchedQuestions.map(q => [q.id, q]));
+    const dbQuestions = idOrder.map(id => byId.get(id)).filter(Boolean);
+
+    const validOptions = new Set(['option_a', 'option_b', 'option_c', 'option_d']);
     let correctCount = 0;
     let wrongCount = 0;
     const questionResults = [];
 
     dbQuestions.forEach(q => {
-      const userSelected = answers[q.id] || null;
+      const rawSelected = answersMap[q.id] ?? answersMap[String(q.id)];
+      const normSelected = typeof rawSelected === 'string' ? rawSelected.trim().toLowerCase() : '';
+      const userSelected = validOptions.has(normSelected) ? normSelected : null;
       let isCorrect = false;
 
-      if (userSelected && userSelected.toLowerCase() === q.answer.toLowerCase()) {
+      if (userSelected && userSelected === String(q.answer || '').toLowerCase()) {
         isCorrect = true;
       }
 
@@ -158,6 +227,14 @@ router.post('/submit', requireAuth, async (req, res) => {
 
     // Generate Explainable AI Feedback
     const explainableFeedback = generateTechnicalFeedback(questionResults);
+    invalidateIntelligenceCache(userId).catch(() => {});
+
+    const gamification = await processVerifiedActivityReward(userId, {
+      module: 'technical',
+      refId: attemptResult.id,
+      isValid: correctCount >= 1,
+      scorePct: percentage
+    }).catch(() => null);
 
     return res.json({
       success: true,
@@ -172,7 +249,8 @@ router.post('/submit', requireAuth, async (req, res) => {
         wrongAnswers: wrongCount,
         percentage,
         questionResults,
-        explainableFeedback
+        explainableFeedback,
+        gamification
       }
     });
 

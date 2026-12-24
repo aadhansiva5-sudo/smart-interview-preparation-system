@@ -1,0 +1,56 @@
+{
+  "name": "PrepSmart — AI Placement Preparation Platform",
+  "short_name": "PrepSmart",
+  "description": "Adaptive aptitude tests, AI coding mentor, technical & voice mock interviews, resume ATS matcher, and student community.",
+  "id": "/?source=pwa",
+  "start_url": "/?source=pwa",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0b1120",
+  "theme_color": "#2563eb",
+  "categories": ["education", "productivity"],
+  "icons": [
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Aptitude Practice",
+      "short_name": "Aptitude",
+      "description": "Jump straight to adaptive placement aptitude tests",
+      "url": "/?view=aptitude",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "Coding Practice",
+      "short_name": "Coding",
+      "description": "Solve DSA problems with hints and complexity guidance",
+      "url": "/?view=coding",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "AI Placement Coach",
+      "short_name": "AI Coach",
+      "description": "Review your study plan and recommendations",
+      "url": "/?view=ai-coach",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    }
+  ]
+}

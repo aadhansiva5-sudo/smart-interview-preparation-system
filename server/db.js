@@ -44,12 +44,29 @@ db.serialize(() => {
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       email TEXT NOT NULL,
       otp_hash TEXT NOT NULL,
+      purpose TEXT DEFAULT 'login',
       expires_at INTEGER NOT NULL,
       used INTEGER DEFAULT 0,
       attempt_count INTEGER DEFAULT 0,
       resend_count INTEGER DEFAULT 0,
       last_resend_at INTEGER,
       created_at INTEGER DEFAULT (strftime('%s', 'now'))
+    )
+  `);
+  // Additive migration for existing DBs lacking otp_verifications.purpose
+  db.run(`ALTER TABLE otp_verifications ADD COLUMN purpose TEXT DEFAULT 'login'`, () => { });
+
+  // Single-use short-lived password reset authorization tokens (SHA-256 hashed)
+  db.run(`
+    CREATE TABLE IF NOT EXISTS password_reset_tokens (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL,
+      email TEXT NOT NULL,
+      token_hash TEXT NOT NULL,
+      expires_at INTEGER NOT NULL,
+      used INTEGER DEFAULT 0,
+      created_at INTEGER DEFAULT (strftime('%s', 'now')),
+      FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
     )
   `);
 
@@ -104,9 +121,14 @@ db.serialize(() => {
       correct_answer TEXT NOT NULL,
       explanation TEXT NOT NULL,
       category TEXT NOT NULL,
-      difficulty TEXT NOT NULL
+      difficulty TEXT NOT NULL,
+      topic TEXT DEFAULT 'General',
+      source TEXT DEFAULT 'bank'
     )
   `);
+
+  db.run(`ALTER TABLE questions ADD COLUMN topic TEXT DEFAULT 'General'`, () => { });
+  db.run(`ALTER TABLE questions ADD COLUMN source TEXT DEFAULT 'bank'`, () => { });
 
   // Create aptitude_attempts table
   db.run(`
@@ -120,10 +142,21 @@ db.serialize(() => {
       correct_answers INTEGER NOT NULL,
       wrong_answers INTEGER NOT NULL,
       percentage REAL NOT NULL,
+      total_time_sec INTEGER DEFAULT 0,
+      avg_time_per_question REAL DEFAULT 0,
+      topic_breakdown_json TEXT DEFAULT '{}',
+      recommended_next_difficulty TEXT DEFAULT 'Medium',
+      mode TEXT DEFAULT 'standard',
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
       FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
     )
   `);
+
+  db.run(`ALTER TABLE aptitude_attempts ADD COLUMN total_time_sec INTEGER DEFAULT 0`, () => { });
+  db.run(`ALTER TABLE aptitude_attempts ADD COLUMN avg_time_per_question REAL DEFAULT 0`, () => { });
+  db.run(`ALTER TABLE aptitude_attempts ADD COLUMN topic_breakdown_json TEXT DEFAULT '{}'`, () => { });
+  db.run(`ALTER TABLE aptitude_attempts ADD COLUMN recommended_next_difficulty TEXT DEFAULT 'Medium'`, () => { });
+  db.run(`ALTER TABLE aptitude_attempts ADD COLUMN mode TEXT DEFAULT 'standard'`, () => { });
 
   // Seed sample questions if questions table is empty
   db.get('SELECT COUNT(*) as count FROM questions', (err, row) => {
@@ -368,6 +401,129 @@ db.serialize(() => {
     }
   });
 
+  // Additive seed for Data Interpretation (10 questions across Easy, Medium, Hard)
+  db.get("SELECT COUNT(*) as count FROM questions WHERE category = 'Data Interpretation'", (err, row) => {
+    if (!err && row && row.count === 0) {
+      const diQuestions = [
+        {
+          question: "Monthly Sales (in units): Jan = 120, Feb = 150, Mar = 180, Apr = 150. What is the average monthly sales from Jan to Apr?",
+          option_a: "145 units", option_b: "150 units", option_c: "155 units", option_d: "160 units",
+          correct_answer: "option_b",
+          explanation: "Total sales = 120 + 150 + 180 + 150 = 600 units across 4 months. Average = 600 / 4 = 150 units.",
+          category: "Data Interpretation", difficulty: "Easy", topic: "Bar & Table Averages"
+        },
+        {
+          question: "In a company pie chart of 400 employees, Engineering occupies 45%, Sales 25%, Operations 20%, and HR 10%. How many employees work in Operations?",
+          option_a: "60", option_b: "80", option_c: "90", option_d: "100",
+          correct_answer: "option_b",
+          explanation: "Operations share = 20% of 400 = (20 / 100) × 400 = 80 employees.",
+          category: "Data Interpretation", difficulty: "Easy", topic: "Pie Charts"
+        },
+        {
+          question: "Revenue Table: Q1 = $40k, Q2 = $50k. What is the percentage increase in revenue from Q1 to Q2?",
+          option_a: "20%", option_b: "25%", option_c: "10%", option_d: "30%",
+          correct_answer: "option_b",
+          explanation: "Increase = $50k - $40k = $10k. Percentage increase = (10 / 40) × 100 = 25%.",
+          category: "Data Interpretation", difficulty: "Easy", topic: "Percentage Growth"
+        },
+        {
+          question: "Department Budget Pie Chart: R&D = 90°, Marketing = 72°, Operations = 108°, Admin = 90°. What fraction of the total budget goes to Marketing?",
+          option_a: "1/4", option_b: "1/5", option_c: "3/10", option_d: "1/6",
+          correct_answer: "option_b",
+          explanation: "A full pie chart is 360°. Marketing share = 72° / 360° = 1/5 (or 20%).",
+          category: "Data Interpretation", difficulty: "Medium", topic: "Pie Charts"
+        },
+        {
+          question: "Factory Output (Units): Plant A produced 320, 360, 400 in 2023-2025; Plant B produced 280, 340, 380 in the same years. What is the ratio of total Plant A output to Plant B output?",
+          option_a: "27 : 25", option_b: "14 : 13", option_c: "9 : 8", option_d: "5 : 4",
+          correct_answer: "option_a",
+          explanation: "Plant A total = 320 + 360 + 400 = 1080. Plant B total = 280 + 340 + 380 = 1000. Ratio = 1080 : 1000 = 27 : 25.",
+          category: "Data Interpretation", difficulty: "Medium", topic: "Comparative Tables"
+        },
+        {
+          question: "Website Traffic Log: Mon 4,000, Tue 5,200, Wed 4,800, Thu 6,000, Fri 5,000. Which day recorded the highest day-over-day percentage jump?",
+          option_a: "Tuesday", option_b: "Thursday", option_c: "Wednesday", option_d: "Friday",
+          correct_answer: "option_a",
+          explanation: "Tue jump = (5200 - 4000) / 4000 = 30%. Thu jump = (6000 - 4800) / 4800 = 25%. Tuesday has the highest growth at 30%.",
+          category: "Data Interpretation", difficulty: "Medium", topic: "Line Graphs & Trends"
+        },
+        {
+          question: "Placement Table: Batch of 250 students — 180 appeared for interviews and 144 received offers. What percentage of appearing students did NOT receive an offer?",
+          option_a: "15%", option_b: "20%", option_c: "25%", option_d: "36%",
+          correct_answer: "option_b",
+          explanation: "Students appearing without offers = 180 - 144 = 36. Percentage = (36 / 180) × 100 = 20%.",
+          category: "Data Interpretation", difficulty: "Medium", topic: "Bar & Table Averages"
+        },
+        {
+          question: "A company's expenses in 2024 were $480k and profit was 25% on expenses. In 2025, expenses rose by 15% and revenue grew by 20%. What was the 2025 profit?",
+          option_a: "$168k", option_b: "$156k", option_c: "$180k", option_d: "$144k",
+          correct_answer: "option_a",
+          explanation: "2024 Revenue = 480 × 1.25 = $600k. 2025 Revenue = 600 × 1.20 = $720k. 2025 Expenses = 480 × 1.15 = $552k. 2025 Profit = 720 - 552 = $168k.",
+          category: "Data Interpretation", difficulty: "Hard", topic: "Profit & Loss Charts"
+        },
+        {
+          question: "Import/Export Chart: In 2022, Imports = $240M and Export/Import ratio = 1.25. In 2023, Exports dropped 10% while Imports stayed unchanged. What was the trade surplus in 2023?",
+          option_a: "$30M", option_b: "$60M", option_c: "$45M", option_d: "$24M",
+          correct_answer: "option_a",
+          explanation: "2022 Exports = 240 × 1.25 = $300M. 2023 Exports = 300 × 0.90 = $270M. With 2023 Imports = $240M, Trade Surplus = 270 - 240 = $30M.",
+          category: "Data Interpretation", difficulty: "Hard", topic: "Ratio Charts"
+        },
+        {
+          question: "Caselet Data: Three branches X, Y, Z sold 1,200 laptops total. X sold 35% of total. Y sold 40% more units than Z. How many laptops did Branch Z sell?",
+          option_a: "300", option_b: "325", option_c: "350", option_d: "420",
+          correct_answer: "option_b",
+          explanation: "X = 35% of 1200 = 420. Remaining (Y + Z) = 1200 - 420 = 780. Since Y = 1.4 Z, 2.4 Z = 780 => Z = 780 / 2.4 = 325.",
+          category: "Data Interpretation", difficulty: "Hard", topic: "Caselet Analysis"
+        }
+      ];
+      const diStmt = db.prepare(`
+        INSERT INTO questions (question, option_a, option_b, option_c, option_d, correct_answer, explanation, category, difficulty, topic, source)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'bank')
+      `);
+      diQuestions.forEach(q => {
+        diStmt.run(q.question, q.option_a, q.option_b, q.option_c, q.option_d, q.correct_answer, q.explanation, q.category, q.difficulty, q.topic);
+      });
+      diStmt.finalize(() => console.log(`Seeded ${diQuestions.length} Data Interpretation questions successfully.`));
+    }
+  });
+
+  // Backfill sub-topics for existing seeded questions that still have 'General' or NULL
+  db.all("SELECT id, category, question, topic FROM questions WHERE topic IS NULL OR topic = '' OR topic = 'General'", (err, rows) => {
+    if (!err && Array.isArray(rows) && rows.length > 0) {
+      const inferTopic = (cat, text) => {
+        const t = (text || '').toLowerCase();
+        if (cat === 'Quantitative Aptitude') {
+          if (t.includes('speed') || t.includes('train') || t.includes('car')) return 'Speed, Time & Distance';
+          if (t.includes('%') || t.includes('percent') || t.includes('profit') || t.includes('cost price')) return 'Percentages & Profit/Loss';
+          if (t.includes('interest') || t.includes('principal') || t.includes('compound')) return 'Simple & Compound Interest';
+          if (t.includes('work') || t.includes('pipe') || t.includes('tank')) return 'Time, Work & Pipes';
+          if (t.includes('ratio') || t.includes('mixture') || t.includes('average')) return 'Averages, Ratios & Mixtures';
+          return 'Quantitative Problem Solving';
+        }
+        if (cat === 'Logical Reasoning') {
+          if (t.includes('sequence') || t.includes('series') || t.includes('missing number')) return 'Number & Pattern Series';
+          if (t.includes('coded') || t.includes('pattern')) return 'Coding-Decoding';
+          if (t.includes('photograph') || t.includes('uncle') || t.includes('father')) return 'Blood Relations';
+          if (t.includes('syllogism') || t.includes('conclusions') || t.includes('assertion')) return 'Syllogisms & Logic';
+          if (t.includes('circle') || t.includes('row') || t.includes('walks')) return 'Seating, Ranking & Directions';
+          return 'Analytical Reasoning';
+        }
+        if (cat === 'Verbal Ability') {
+          if (t.includes('synonym') || t.includes('antonym') || t.includes('meaning') || t.includes('analogy')) return 'Vocabulary & Analogies';
+          if (t.includes('grammatically') || t.includes('error') || t.includes('blank')) return 'Grammar & Sentence Correction';
+          if (t.includes('idiom')) return 'Idioms & Usage';
+          if (t.includes('order the sentences') || t.includes('paragraph')) return 'Para Jumbles';
+          return 'Verbal Comprehension';
+        }
+        if (cat === 'Data Interpretation') return 'Charts & Data Tables';
+        return cat || 'General';
+      };
+      const up = db.prepare('UPDATE questions SET topic = ? WHERE id = ?');
+      rows.forEach(r => up.run(inferTopic(r.category, r.question), r.id));
+      up.finalize();
+    }
+  });
+
   // Create coding_questions table
   db.run(`
     CREATE TABLE IF NOT EXISTS coding_questions (
@@ -379,10 +535,17 @@ db.serialize(() => {
       example_input TEXT NOT NULL,
       example_output TEXT NOT NULL,
       starter_code TEXT NOT NULL,
+      starter_code_java TEXT DEFAULT '',
+      starter_code_cpp TEXT DEFAULT '',
       test_cases TEXT NOT NULL,
+      hidden_test_cases TEXT DEFAULT '[]',
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP
     )
   `);
+
+  db.run(`ALTER TABLE coding_questions ADD COLUMN starter_code_java TEXT DEFAULT ''`, () => { });
+  db.run(`ALTER TABLE coding_questions ADD COLUMN starter_code_cpp TEXT DEFAULT ''`, () => { });
+  db.run(`ALTER TABLE coding_questions ADD COLUMN hidden_test_cases TEXT DEFAULT '[]'`, () => { });
 
   // Create coding_attempts table
   db.run(`
@@ -392,7 +555,33 @@ db.serialize(() => {
       question_id INTEGER NOT NULL,
       submitted_code TEXT NOT NULL,
       status TEXT NOT NULL,
+      language TEXT DEFAULT 'python',
+      mode TEXT DEFAULT 'practice',
+      runtime_ms REAL,
+      memory_kb INTEGER,
+      passed_cases INTEGER DEFAULT 0,
+      total_cases INTEGER DEFAULT 0,
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE,
+      FOREIGN KEY(question_id) REFERENCES coding_questions(id) ON DELETE CASCADE
+    )
+  `);
+
+  db.run(`ALTER TABLE coding_attempts ADD COLUMN language TEXT DEFAULT 'python'`, () => { });
+  db.run(`ALTER TABLE coding_attempts ADD COLUMN mode TEXT DEFAULT 'practice'`, () => { });
+  db.run(`ALTER TABLE coding_attempts ADD COLUMN runtime_ms REAL`, () => { });
+  db.run(`ALTER TABLE coding_attempts ADD COLUMN memory_kb INTEGER`, () => { });
+  db.run(`ALTER TABLE coding_attempts ADD COLUMN passed_cases INTEGER DEFAULT 0`, () => { });
+  db.run(`ALTER TABLE coding_attempts ADD COLUMN total_cases INTEGER DEFAULT 0`, () => { });
+
+  // Bookmarked coding problems per user
+  db.run(`
+    CREATE TABLE IF NOT EXISTS coding_bookmarks (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL,
+      question_id INTEGER NOT NULL,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(user_id, question_id),
       FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE,
       FOREIGN KEY(question_id) REFERENCES coding_questions(id) ON DELETE CASCADE
     )
@@ -557,6 +746,172 @@ db.serialize(() => {
       stmt.finalize(() => {
         console.log(`Seeded ${sampleCodingQuestions.length} coding questions successfully.`);
       });
+    }
+  });
+
+  // Backfill Java/C++ starter templates and hidden edge test cases onto existing coding_questions
+  db.all("SELECT id, title, starter_code, starter_code_java, starter_code_cpp, hidden_test_cases FROM coding_questions", (err, cRows) => {
+    if (!err && Array.isArray(cRows)) {
+      const hiddenMap = {
+        'Reverse a String': [
+          { input: '', expected_output: '' },
+          { input: 'a', expected_output: 'a' }
+        ],
+        'Palindrome Check': [
+          { input: 'a', expected_output: true },
+          { input: 'level', expected_output: true }
+        ],
+        'Prime Number Check': [
+          { input: 2, expected_output: true },
+          { input: 0, expected_output: false },
+          { input: 29, expected_output: true }
+        ],
+        'Fibonacci Series': [
+          { input: 2, expected_output: [0, 1] },
+          { input: 6, expected_output: [0, 1, 1, 2, 3, 5] }
+        ],
+        'Factorial of a Number': [
+          { input: 1, expected_output: 1 },
+          { input: 7, expected_output: 5040 }
+        ],
+        'Largest Number in List': [
+          { input: [0, -1, -5], expected_output: 0 },
+          { input: [100, 99, 100], expected_output: 100 }
+        ],
+        'Count Vowels in String': [
+          { input: 'AEIOU', expected_output: 5 },
+          { input: '', expected_output: 0 }
+        ],
+        'Sum of Array Elements': [
+          { input: [-3, -7, 10], expected_output: 0 },
+          { input: [100], expected_output: 100 }
+        ],
+        'Even or Odd Check': [
+          { input: -4, expected_output: 'Even' },
+          { input: -3, expected_output: 'Odd' }
+        ],
+        'Remove Duplicates from List': [
+          { input: [], expected_output: [] },
+          { input: [5, 5, 5], expected_output: [5] }
+        ]
+      };
+
+      const templateByTitle = {
+        'Reverse a String': {
+          java: 'public class Solution {\n  public static String reverseString(String s) {\n    // Write your code here\n    return "";\n  }\n}',
+          cpp: '#include <string>\nusing namespace std;\n\nstring reverseString(string s) {\n  // Write your code here\n  return "";\n}'
+        },
+        'Palindrome Check': {
+          java: 'public class Solution {\n  public static boolean isPalindrome(String s) {\n    // Write your code here\n    return false;\n  }\n}',
+          cpp: '#include <string>\nusing namespace std;\n\nbool isPalindrome(string s) {\n  // Write your code here\n  return false;\n}'
+        },
+        'Prime Number Check': {
+          java: 'public class Solution {\n  public static boolean isPrime(int n) {\n    // Write your code here\n    return false;\n  }\n}',
+          cpp: 'bool isPrime(int n) {\n  // Write your code here\n  return false;\n}'
+        },
+        'Fibonacci Series': {
+          java: 'import java.util.*;\npublic class Solution {\n  public static List<Integer> fibonacci(int n) {\n    // Write your code here\n    return new ArrayList<>();\n  }\n}',
+          cpp: '#include <vector>\nusing namespace std;\n\nvector<int> fibonacci(int n) {\n  // Write your code here\n  return {};\n}'
+        },
+        'Factorial of a Number': {
+          java: 'public class Solution {\n  public static long factorial(int n) {\n    // Write your code here\n    return 1;\n  }\n}',
+          cpp: 'long long factorial(int n) {\n  // Write your code here\n  return 1;\n}'
+        },
+        'Largest Number in List': {
+          java: 'public class Solution {\n  public static int findLargest(int[] numbers) {\n    // Write your code here\n    return 0;\n  }\n}',
+          cpp: '#include <vector>\nusing namespace std;\n\nint findLargest(vector<int> numbers) {\n  // Write your code here\n  return 0;\n}'
+        },
+        'Count Vowels in String': {
+          java: 'public class Solution {\n  public static int countVowels(String s) {\n    // Write your code here\n    return 0;\n  }\n}',
+          cpp: '#include <string>\nusing namespace std;\n\nint countVowels(string s) {\n  // Write your code here\n  return 0;\n}'
+        },
+        'Sum of Array Elements': {
+          java: 'public class Solution {\n  public static long sumArray(int[] arr) {\n    // Write your code here\n    return 0;\n  }\n}',
+          cpp: '#include <vector>\nusing namespace std;\n\nlong long sumArray(vector<int> arr) {\n  // Write your code here\n  return 0;\n}'
+        },
+        'Even or Odd Check': {
+          java: 'public class Solution {\n  public static String evenOrOdd(int number) {\n    // Write your code here\n    return "";\n  }\n}',
+          cpp: '#include <string>\nusing namespace std;\n\nstring evenOrOdd(int number) {\n  // Write your code here\n  return "";\n}'
+        },
+        'Remove Duplicates from List': {
+          java: 'import java.util.*;\npublic class Solution {\n  public static List<String> removeDuplicates(List<String> lst) {\n    // Write your code here\n    return new ArrayList<>();\n  }\n}',
+          cpp: '#include <vector>\n#include <string>\nusing namespace std;\n\nvector<string> removeDuplicates(vector<string> lst) {\n  // Write your code here\n  return {};\n}'
+        }
+      };
+
+      const upd = db.prepare(`UPDATE coding_questions SET starter_code_java = ?, starter_code_cpp = ?, hidden_test_cases = ? WHERE id = ?`);
+      cRows.forEach(r => {
+        const tmpl = templateByTitle[r.title] || {
+          java: 'public class Solution {\n  public static String solve(String input) {\n    // Write your code here\n    return "";\n  }\n}',
+          cpp: '#include <string>\nusing namespace std;\n\nstring solve(string input) {\n  // Write your code here\n  return "";\n}'
+        };
+        const javaCode = (r.starter_code_java && r.starter_code_java.trim()) ? r.starter_code_java : tmpl.java;
+        const cppCode = (r.starter_code_cpp && r.starter_code_cpp.trim()) ? r.starter_code_cpp : tmpl.cpp;
+        let hidJson = r.hidden_test_cases;
+        if (!hidJson || hidJson === '[]') {
+          hidJson = JSON.stringify(hiddenMap[r.title] || []);
+        }
+        upd.run(javaCode, cppCode, hidJson, r.id);
+      });
+      upd.finalize();
+    }
+  });
+
+  // Additive seed for 2 Hard Coding challenges if none exist yet
+  db.get("SELECT COUNT(*) as count FROM coding_questions WHERE difficulty = 'Hard'", (err, row) => {
+    if (!err && row && row.count === 0) {
+      const hardProblems = [
+        {
+          title: 'Maximum Subarray Sum',
+          description: 'Write a function `max_subarray_sum(numbers)` that accepts a non-empty list of integers `numbers` and returns the largest sum of any contiguous subarray (Kadane\'s Algorithm).',
+          difficulty: 'Hard',
+          category: 'Algorithms',
+          example_input: '[-2, 1, -3, 4, -1, 2, 1, -5, 4]',
+          example_output: '6',
+          starter_code: 'def max_subarray_sum(numbers):\n    # Write your code here (Kadane\'s Algorithm recommended)\n    pass',
+          starter_code_java: 'public class Solution {\n  public static int maxSubarraySum(int[] numbers) {\n    // Write your code here\n    return 0;\n  }\n}',
+          starter_code_cpp: '#include <vector>\nusing namespace std;\n\nint maxSubarraySum(vector<int> numbers) {\n  // Write your code here\n  return 0;\n}',
+          test_cases: JSON.stringify([
+            { input: [-2, 1, -3, 4, -1, 2, 1, -5, 4], expected_output: 6 },
+            { input: [1], expected_output: 1 },
+            { input: [5, 4, -1, 7, 8], expected_output: 23 }
+          ]),
+          hidden_test_cases: JSON.stringify([
+            { input: [-5, -2, -8, -1], expected_output: -1 },
+            { input: [0, 0, -1, 2, 3], expected_output: 5 }
+          ])
+        },
+        {
+          title: 'Longest Palindromic Substring Length',
+          description: 'Write a function `longest_palindrome_len(s)` that accepts a string `s` and returns the integer length of the longest palindromic substring inside `s`.',
+          difficulty: 'Hard',
+          category: 'Dynamic Programming',
+          example_input: '"babad"',
+          example_output: '3',
+          starter_code: 'def longest_palindrome_len(s):\n    # Write your code here\n    pass',
+          starter_code_java: 'public class Solution {\n  public static int longestPalindromeLen(String s) {\n    // Write your code here\n    return 0;\n  }\n}',
+          starter_code_cpp: '#include <string>\nusing namespace std;\n\nint longestPalindromeLen(string s) {\n  // Write your code here\n  return 0;\n}',
+          test_cases: JSON.stringify([
+            { input: 'babad', expected_output: 3 },
+            { input: 'cbbd', expected_output: 2 },
+            { input: 'racecar', expected_output: 7 }
+          ]),
+          hidden_test_cases: JSON.stringify([
+            { input: '', expected_output: 0 },
+            { input: 'a', expected_output: 1 },
+            { input: 'forgeeksskeegfor', expected_output: 10 }
+          ])
+        }
+      ];
+      const hStmt = db.prepare(`
+        INSERT INTO coding_questions
+          (title, description, difficulty, category, example_input, example_output, starter_code, starter_code_java, starter_code_cpp, test_cases, hidden_test_cases)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      hardProblems.forEach(p => {
+        hStmt.run(p.title, p.description, p.difficulty, p.category, p.example_input, p.example_output, p.starter_code, p.starter_code_java, p.starter_code_cpp, p.test_cases, p.hidden_test_cases);
+      });
+      hStmt.finalize();
     }
   });
 
@@ -984,14 +1339,521 @@ db.serialize(() => {
   db.run(`ALTER TABLE users ADD COLUMN language TEXT DEFAULT 'en'`, () => { });
   db.run(`ALTER TABLE users ADD COLUMN avatar_color TEXT DEFAULT 'blue'`, () => { });
   db.run(`ALTER TABLE users ADD COLUMN photo_url TEXT DEFAULT NULL`, () => { });
+  db.run(`ALTER TABLE users ADD COLUMN degree TEXT DEFAULT ''`, () => { });
+  db.run(`ALTER TABLE users ADD COLUMN graduation_year INTEGER DEFAULT 2026`, () => { });
+
+  // Additive Resume Analyzer columns for JD matching & checklist persistence
+  db.run(`ALTER TABLE resume_analyses ADD COLUMN job_description TEXT DEFAULT ''`, () => { });
+  db.run(`ALTER TABLE resume_analyses ADD COLUMN extracted_text TEXT DEFAULT ''`, () => { });
+  db.run(`ALTER TABLE resume_analyses ADD COLUMN checklist_state TEXT DEFAULT '{}'`, () => { });
+
+  // Additive tables for AI Personal Placement Coach
+  db.run(`
+    CREATE TABLE IF NOT EXISTS ai_coach_messages (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL,
+      role TEXT NOT NULL,
+      message TEXT NOT NULL,
+      intent TEXT DEFAULT 'general',
+      structured_json TEXT,
+      ai_source TEXT DEFAULT 'fallback',
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+    )
+  `);
+
+  db.run(`
+    CREATE TABLE IF NOT EXISTS ai_study_plan_tasks (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL,
+      plan_date TEXT NOT NULL,
+      title TEXT NOT NULL,
+      topic TEXT NOT NULL,
+      module_key TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      priority TEXT DEFAULT 'Medium',
+      estimated_minutes INTEGER DEFAULT 20,
+      status TEXT DEFAULT 'pending',
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+    )
+  `);
+
+  // Additive tables for Adaptive Aptitude Learning System
+  db.run(`
+    CREATE TABLE IF NOT EXISTS aptitude_session_drafts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL UNIQUE,
+      category TEXT NOT NULL,
+      difficulty TEXT NOT NULL,
+      mode TEXT DEFAULT 'standard',
+      question_ids_json TEXT NOT NULL,
+      answers_json TEXT DEFAULT '{}',
+      marked_review_json TEXT DEFAULT '[]',
+      question_times_json TEXT DEFAULT '{}',
+      current_index INTEGER DEFAULT 0,
+      overall_elapsed_sec INTEGER DEFAULT 0,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+    )
+  `);
+
+  db.run(`
+    CREATE TABLE IF NOT EXISTS aptitude_bookmarks (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL,
+      question_id INTEGER NOT NULL,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(user_id, question_id),
+      FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE,
+      FOREIGN KEY(question_id) REFERENCES questions(id) ON DELETE CASCADE
+    )
+  `);
+
+  db.run(`
+    CREATE TABLE IF NOT EXISTS aptitude_mistakes (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL,
+      question_id INTEGER NOT NULL,
+      last_selected_option TEXT,
+      wrong_count INTEGER DEFAULT 1,
+      resolved INTEGER DEFAULT 0,
+      last_missed_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      last_practiced_at DATETIME,
+      UNIQUE(user_id, question_id),
+      FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE,
+      FOREIGN KEY(question_id) REFERENCES questions(id) ON DELETE CASCADE
+    )
+  `);
+
+  db.run(`
+    CREATE TABLE IF NOT EXISTS ai_coach_recommendation_history (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL,
+      overall_score INTEGER NOT NULL,
+      recommendations_json TEXT NOT NULL,
+      adaptive_levels_json TEXT DEFAULT '{}',
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+    )
+  `);
+
+  // Company-Specific Placement Preparation Module tables
+  db.run(`
+    CREATE TABLE IF NOT EXISTS companies (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      slug TEXT NOT NULL UNIQUE,
+      name TEXT NOT NULL,
+      industry TEXT NOT NULL,
+      company_type TEXT NOT NULL,
+      headquarters TEXT DEFAULT '',
+      overview TEXT NOT NULL,
+      verified_source_note TEXT NOT NULL,
+      historical_pattern_note TEXT NOT NULL,
+      roles_json TEXT NOT NULL,
+      aptitude_topics_json TEXT NOT NULL,
+      coding_topics_json TEXT NOT NULL,
+      technical_topics_json TEXT NOT NULL,
+      hr_themes_json TEXT NOT NULL,
+      mock_pattern_json TEXT NOT NULL,
+      category TEXT DEFAULT 'Product-Based',
+      careers_url TEXT DEFAULT '',
+      locations_json TEXT DEFAULT '[]',
+      work_modes_json TEXT DEFAULT '["On-site"]',
+      experience_levels_json TEXT DEFAULT '["Fresher"]',
+      eligibility_note TEXT DEFAULT '',
+      logo_badge TEXT DEFAULT '',
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+
+  db.run(`ALTER TABLE companies ADD COLUMN category TEXT DEFAULT 'Product-Based'`, () => { });
+  db.run(`ALTER TABLE companies ADD COLUMN careers_url TEXT DEFAULT ''`, () => { });
+  db.run(`ALTER TABLE companies ADD COLUMN locations_json TEXT DEFAULT '[]'`, () => { });
+  db.run(`ALTER TABLE companies ADD COLUMN work_modes_json TEXT DEFAULT '["On-site"]'`, () => { });
+  db.run(`ALTER TABLE companies ADD COLUMN experience_levels_json TEXT DEFAULT '["Fresher"]'`, () => { });
+  db.run(`ALTER TABLE companies ADD COLUMN eligibility_note TEXT DEFAULT ''`, () => { });
+  db.run(`ALTER TABLE companies ADD COLUMN logo_badge TEXT DEFAULT ''`, () => { });
+
+  db.run(`
+    CREATE TABLE IF NOT EXISTS company_bookmarks (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL,
+      company_id INTEGER NOT NULL,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(user_id, company_id),
+      FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE,
+      FOREIGN KEY(company_id) REFERENCES companies(id) ON DELETE CASCADE
+    )
+  `);
+
+  db.run(`
+    CREATE TABLE IF NOT EXISTS company_prep_plans (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL,
+      company_id INTEGER NOT NULL,
+      role_name TEXT NOT NULL,
+      roadmap_json TEXT NOT NULL,
+      checklist_state_json TEXT DEFAULT '{}',
+      readiness_snapshot INTEGER DEFAULT 0,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(user_id, company_id, role_name),
+      FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE,
+      FOREIGN KEY(company_id) REFERENCES companies(id) ON DELETE CASCADE
+    )
+  `);
+
+  db.run(`
+    CREATE TABLE IF NOT EXISTS company_mock_sessions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      session_uid TEXT NOT NULL UNIQUE,
+      user_id INTEGER NOT NULL,
+      company_id INTEGER NOT NULL,
+      role_name TEXT NOT NULL,
+      questions_meta_json TEXT NOT NULL,
+      submitted INTEGER DEFAULT 0,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE,
+      FOREIGN KEY(company_id) REFERENCES companies(id) ON DELETE CASCADE
+    )
+  `);
+
+  db.run(`
+    CREATE TABLE IF NOT EXISTS company_mock_attempts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL,
+      company_id INTEGER NOT NULL,
+      role_name TEXT NOT NULL,
+      total_questions INTEGER NOT NULL,
+      correct_answers INTEGER NOT NULL,
+      score_percentage INTEGER NOT NULL,
+      breakdown_json TEXT DEFAULT '{}',
+      answers_json TEXT DEFAULT '[]',
+      time_spent_sec INTEGER DEFAULT 0,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE,
+      FOREIGN KEY(company_id) REFERENCES companies(id) ON DELETE CASCADE
+    )
+  `);
+
+  // Additive columns for Voice-Based AI Mock Interview transcripts, mode, privacy consent, and 5D scoring
+  db.run(`ALTER TABLE mock_interviews ADD COLUMN interview_mode TEXT DEFAULT 'voice'`, () => { });
+  db.run(`ALTER TABLE mock_interviews ADD COLUMN duration_sec INTEGER DEFAULT 0`, () => { });
+  db.run(`ALTER TABLE mock_interviews ADD COLUMN audio_consent INTEGER DEFAULT 0`, () => { });
+  db.run(`ALTER TABLE mock_interviews ADD COLUMN transcript_json TEXT DEFAULT '[]'`, () => { });
+  db.run(`ALTER TABLE mock_interviews ADD COLUMN concept_scores_json TEXT DEFAULT '{}'`, () => { });
+
+  // Step 8: Unified Placement Intelligence Cache & User Configurable Weights
+  db.run(`
+    CREATE TABLE IF NOT EXISTS placement_intelligence_cache (
+      user_id INTEGER PRIMARY KEY,
+      snapshot_json TEXT NOT NULL,
+      weights_json TEXT DEFAULT '{}',
+      dirty INTEGER DEFAULT 0,
+      refreshed_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+    )
+  `);
+  db.run(`ALTER TABLE users ADD COLUMN intelligence_weights_json TEXT DEFAULT ''`, () => { });
+  db.run(`
+    CREATE TABLE IF NOT EXISTS intelligence_recommendation_actions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL,
+      rec_key TEXT NOT NULL,
+      action_type TEXT NOT NULL,
+      title TEXT DEFAULT '',
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(user_id, rec_key),
+      FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+    )
+  `);
+
+  // Gamification Engine Tables (anti-duplicate UNIQUE ledger keys)
+  db.run(`
+    CREATE TABLE IF NOT EXISTS student_gamification (
+      user_id INTEGER PRIMARY KEY,
+      total_xp INTEGER DEFAULT 0,
+      current_streak INTEGER DEFAULT 0,
+      longest_streak INTEGER DEFAULT 0,
+      last_activity_date TEXT DEFAULT '',
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+    )
+  `);
+
+  db.run(`
+    CREATE TABLE IF NOT EXISTS gamification_xp_ledger (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL,
+      event_key TEXT NOT NULL,
+      source_module TEXT NOT NULL,
+      ref_id TEXT DEFAULT '',
+      xp_amount INTEGER NOT NULL,
+      description TEXT DEFAULT '',
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(user_id, event_key),
+      FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+    )
+  `);
+
+  db.run(`
+    CREATE TABLE IF NOT EXISTS student_achievements (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL,
+      badge_key TEXT NOT NULL,
+      title TEXT NOT NULL,
+      category TEXT NOT NULL,
+      description TEXT DEFAULT '',
+      icon TEXT DEFAULT 'award',
+      unlocked_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(user_id, badge_key),
+      FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+    )
+  `);
+
+  // Student Community & Study Groups Tables
+  db.run(`
+    CREATE TABLE IF NOT EXISTS community_posts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL,
+      topic_space TEXT NOT NULL,
+      post_type TEXT DEFAULT 'discussion',
+      title TEXT NOT NULL,
+      content TEXT NOT NULL,
+      code_snippet TEXT DEFAULT '',
+      code_language TEXT DEFAULT '',
+      coding_question_id INTEGER DEFAULT NULL,
+      is_hidden INTEGER DEFAULT 0,
+      report_count INTEGER DEFAULT 0,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+    )
+  `);
+
+  db.run(`
+    CREATE TABLE IF NOT EXISTS community_comments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      post_id INTEGER NOT NULL,
+      user_id INTEGER NOT NULL,
+      parent_comment_id INTEGER DEFAULT NULL,
+      content TEXT NOT NULL,
+      is_hidden INTEGER DEFAULT 0,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY(post_id) REFERENCES community_posts(id) ON DELETE CASCADE,
+      FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+    )
+  `);
+
+  db.run(`
+    CREATE TABLE IF NOT EXISTS community_post_likes (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      post_id INTEGER NOT NULL,
+      user_id INTEGER NOT NULL,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(post_id, user_id),
+      FOREIGN KEY(post_id) REFERENCES community_posts(id) ON DELETE CASCADE,
+      FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+    )
+  `);
+
+  db.run(`
+    CREATE TABLE IF NOT EXISTS community_post_bookmarks (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      post_id INTEGER NOT NULL,
+      user_id INTEGER NOT NULL,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(post_id, user_id),
+      FOREIGN KEY(post_id) REFERENCES community_posts(id) ON DELETE CASCADE,
+      FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+    )
+  `);
+
+  db.run(`
+    CREATE TABLE IF NOT EXISTS community_reports (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      post_id INTEGER NOT NULL,
+      reporter_user_id INTEGER NOT NULL,
+      reason TEXT NOT NULL,
+      details TEXT DEFAULT '',
+      status TEXT DEFAULT 'open',
+      reviewed_by INTEGER DEFAULT NULL,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(post_id, reporter_user_id),
+      FOREIGN KEY(post_id) REFERENCES community_posts(id) ON DELETE CASCADE,
+      FOREIGN KEY(reporter_user_id) REFERENCES users(id) ON DELETE CASCADE
+    )
+  `);
+
+  db.run(`
+    CREATE TABLE IF NOT EXISTS study_groups (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      creator_user_id INTEGER NOT NULL,
+      name TEXT NOT NULL,
+      topic_space TEXT NOT NULL,
+      target_role TEXT DEFAULT 'Full Stack Developer',
+      description TEXT NOT NULL,
+      max_members INTEGER DEFAULT 25,
+      is_archived INTEGER DEFAULT 0,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY(creator_user_id) REFERENCES users(id) ON DELETE CASCADE
+    )
+  `);
+
+  db.run(`
+    CREATE TABLE IF NOT EXISTS study_group_members (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      group_id INTEGER NOT NULL,
+      user_id INTEGER NOT NULL,
+      role TEXT DEFAULT 'member',
+      joined_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(group_id, user_id),
+      FOREIGN KEY(group_id) REFERENCES study_groups(id) ON DELETE CASCADE,
+      FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+    )
+  `);
+
+  // Daily Progress Feedback & Motivational Notifications Tables
+  db.run(`
+    CREATE TABLE IF NOT EXISTS notification_preferences (
+      user_id INTEGER PRIMARY KEY,
+      daily_reminders_enabled INTEGER DEFAULT 1,
+      practice_reminders INTEGER DEFAULT 1,
+      interview_reminders INTEGER DEFAULT 1,
+      progress_updates INTEGER DEFAULT 1,
+      browser_push_enabled INTEGER DEFAULT 0,
+      reminder_time TEXT DEFAULT '20:00',
+      timezone TEXT DEFAULT 'UTC',
+      daily_goal_sessions INTEGER DEFAULT 3,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+    )
+  `);
+
+  db.run(`
+    CREATE TABLE IF NOT EXISTS daily_notifications (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL,
+      report_date TEXT NOT NULL,
+      goal_target INTEGER NOT NULL,
+      completed_sessions INTEGER NOT NULL,
+      goal_percentage INTEGER NOT NULL,
+      category TEXT NOT NULL,
+      title TEXT NOT NULL,
+      message TEXT NOT NULL,
+      metrics_json TEXT NOT NULL,
+      tomorrow_target TEXT NOT NULL,
+      is_read INTEGER DEFAULT 0,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE(user_id, report_date),
+      FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+    )
+  `);
+
+  db.run(`
+    CREATE TABLE IF NOT EXISTS subscriptions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL,
+      plan_name TEXT NOT NULL DEFAULT 'Free',
+      subscription_status TEXT NOT NULL DEFAULT 'pending',
+      payment_status TEXT NOT NULL DEFAULT 'pending',
+      amount_inr INTEGER NOT NULL DEFAULT 0,
+      currency TEXT NOT NULL DEFAULT 'INR',
+      payment_mode TEXT NOT NULL DEFAULT 'DEMO',
+      payment_provider TEXT NOT NULL DEFAULT 'demo_razorpay_ready',
+      order_reference TEXT UNIQUE NOT NULL,
+      transaction_reference TEXT UNIQUE,
+      failure_reason TEXT,
+      start_date DATETIME,
+      expiry_date DATETIME,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+    )
+  `);
+
+  db.run(`
+    CREATE INDEX IF NOT EXISTS idx_subscriptions_user_status
+    ON subscriptions(user_id, subscription_status, expiry_date)
+  `);
+
+  db.run(`
+    CREATE TABLE IF NOT EXISTS razorpay_webhook_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      event_id TEXT UNIQUE NOT NULL,
+      event_type TEXT NOT NULL,
+      razorpay_order_id TEXT,
+      razorpay_payment_id TEXT,
+      status TEXT NOT NULL DEFAULT 'processed',
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+
+  // Safe additive migration for Razorpay Test Mode columns (preserves all existing Demo records)
+  db.all('PRAGMA table_info(subscriptions)', (err, cols) => {
+    if (err || !Array.isArray(cols)) {
+      if (typeof resolveDbReady === 'function') resolveDbReady();
+      return;
+    }
+    const names = new Set(cols.map((c) => c.name));
+    const additions = [
+      { col: 'razorpay_order_id', sql: 'ALTER TABLE subscriptions ADD COLUMN razorpay_order_id TEXT' },
+      { col: 'razorpay_payment_id', sql: 'ALTER TABLE subscriptions ADD COLUMN razorpay_payment_id TEXT' },
+      { col: 'amount_paise', sql: 'ALTER TABLE subscriptions ADD COLUMN amount_paise INTEGER DEFAULT 0' },
+      { col: 'razorpay_signature', sql: 'ALTER TABLE subscriptions ADD COLUMN razorpay_signature TEXT' },
+      { col: 'webhook_verified', sql: 'ALTER TABLE subscriptions ADD COLUMN webhook_verified INTEGER DEFAULT 0' }
+    ];
+    db.serialize(() => {
+      additions.forEach(({ col, sql }) => {
+        if (!names.has(col)) {
+          db.run(sql, (alterErr) => {
+            if (alterErr && !/duplicate column/i.test(alterErr.message || '')) {
+              console.error(`Migration error adding subscriptions.${col}:`, alterErr.message);
+            }
+          });
+        }
+      });
+      db.run(`
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_subscriptions_rzp_order_id
+        ON subscriptions(razorpay_order_id)
+        WHERE razorpay_order_id IS NOT NULL
+      `);
+      db.run(`
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_subscriptions_rzp_payment_id
+        ON subscriptions(razorpay_payment_id)
+        WHERE razorpay_payment_id IS NOT NULL
+      `);
+      db.run(`
+        CREATE TABLE IF NOT EXISTS mock_interview_sessions (
+          session_id TEXT PRIMARY KEY,
+          user_id INTEGER NOT NULL,
+          target_role TEXT NOT NULL,
+          interview_type TEXT NOT NULL,
+          requested_difficulty TEXT NOT NULL,
+          effective_difficulty TEXT NOT NULL,
+          is_completed INTEGER NOT NULL DEFAULT 0,
+          created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+          completed_at DATETIME,
+          FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+        )
+      `, () => {
+        if (typeof resolveDbReady === 'function') resolveDbReady();
+      });
+    });
+  });
 });
 
-
-
+let resolveDbReady;
+const dbReady = new Promise((resolve) => {
+  resolveDbReady = resolve;
+});
 
 // Promise wrappers for async/await usage
 const dbAsync = {
-  get: (sql, params = []) => {
+  get: async (sql, params = []) => {
+    await dbReady;
     return new Promise((resolve, reject) => {
       db.get(sql, params, (err, row) => {
         if (err) reject(err);
@@ -1000,7 +1862,8 @@ const dbAsync = {
     });
   },
 
-  all: (sql, params = []) => {
+  all: async (sql, params = []) => {
+    await dbReady;
     return new Promise((resolve, reject) => {
       db.all(sql, params, (err, rows) => {
         if (err) reject(err);
@@ -1009,7 +1872,8 @@ const dbAsync = {
     });
   },
 
-  run: (sql, params = []) => {
+  run: async (sql, params = []) => {
+    await dbReady;
     return new Promise((resolve, reject) => {
       db.run(sql, params, function (err) {
         if (err) reject(err);
@@ -1019,5 +1883,5 @@ const dbAsync = {
   }
 };
 
-module.exports = { db, dbAsync };
+module.exports = { db, dbAsync, dbReady };
 

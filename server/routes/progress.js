@@ -4,6 +4,8 @@ const { requireAuth } = require('../middleware/auth');
 const { getStudentSkillProfile } = require('../services/skillProfileService');
 const { generatePersonalizedRecommendations } = require('../services/recommendationEngineService');
 const { getKnowledgeTracingOverview } = require('../services/knowledgeTracingService');
+const { computeStudentModuleSummary } = require('../services/readinessService');
+const { getGamificationOverview } = require('../services/gamificationService');
 
 const router = express.Router();
 
@@ -16,92 +18,16 @@ router.get('/summary', requireAuth, async (req, res) => {
   try {
     const userId = req.session.userId;
 
-    // 1. Aptitude Performance
-    const aptitudeRow = await dbAsync.get(
-      `SELECT AVG(percentage) as avg_score, COUNT(*) as count FROM aptitude_attempts WHERE user_id = ?`,
-      [userId]
-    );
-    const aptitudeAttempts = aptitudeRow ? aptitudeRow.count : 0;
-    const aptitudeScore = (aptitudeAttempts > 0 && aptitudeRow.avg_score !== null)
-      ? Math.round(aptitudeRow.avg_score)
-      : null;
-
-    // 2. Coding Performance
-    const codingRow = await dbAsync.get(
-      `SELECT COUNT(*) as total_sub,
-              SUM(CASE WHEN status = 'Accepted' THEN 1 ELSE 0 END) as accepted_sub,
-              AVG(CASE WHEN status = 'Accepted' THEN 100 ELSE 30 END) as avg_score
-       FROM coding_attempts WHERE user_id = ?`,
-      [userId]
-    );
-    const codingSubmissions = codingRow ? codingRow.total_sub : 0;
-    const codingScore = (codingSubmissions > 0 && codingRow.avg_score !== null)
-      ? Math.round(codingRow.avg_score)
-      : null;
-
-    // 3. Technical Interview Performance
-    const techRow = await dbAsync.get(
-      `SELECT AVG(percentage) as avg_score, COUNT(*) as count FROM technical_attempts WHERE user_id = ?`,
-      [userId]
-    );
-    const techAttempts = techRow ? techRow.count : 0;
-    const techScore = (techAttempts > 0 && techRow.avg_score !== null)
-      ? Math.round(techRow.avg_score)
-      : null;
-
-    // 4. AI Mock Interview Performance
-    const mockRow = await dbAsync.get(
-      `SELECT AVG(final_score) as avg_score, COUNT(*) as count FROM mock_interviews WHERE user_id = ?`,
-      [userId]
-    );
-    const mockAttempts = mockRow ? mockRow.count : 0;
-    const mockScore = (mockAttempts > 0 && mockRow.avg_score !== null)
-      ? Math.round(mockRow.avg_score)
-      : null;
-
-    // 5. Resume Analyzer Performance
-    const resumeRow = await dbAsync.get(
-      `SELECT score, match_percentage FROM resume_analyses WHERE user_id = ? ORDER BY created_at DESC LIMIT 1`,
-      [userId]
-    );
-    const resumeScore = resumeRow ? Math.round(resumeRow.score) : null;
-    const resumeMatchPct = resumeRow ? Math.round(resumeRow.match_percentage) : null;
-
-    // Build Module Map
-    const modules = [
-      { key: 'aptitude', name: 'Aptitude Practice', score: aptitudeScore, count: aptitudeAttempts, unit: 'attempts', targetView: 'aptitude' },
-      { key: 'coding', name: 'Coding Practice', score: codingScore, count: codingSubmissions, unit: 'submissions', targetView: 'coding' },
-      { key: 'technical', name: 'Technical Interview', score: techScore, count: techAttempts, unit: 'quizzes', targetView: 'technical' },
-      { key: 'mock', name: 'AI Mock Interview', score: mockScore, count: mockAttempts, unit: 'sessions', targetView: 'mock' },
-      { key: 'resume', name: 'Resume Analyzer', score: resumeScore, count: resumeRow ? 1 : 0, unit: 'analyses', targetView: 'resume' }
-    ];
-
-    // Calculate Overall Preparation Score
-    const weights = { aptitude: 0.20, coding: 0.25, technical: 0.25, mock: 0.20, resume: 0.10 };
-    let totalWeightedScore = 0;
-    let totalWeightUsed = 0;
-    let attemptedModulesCount = 0;
-
-    modules.forEach(m => {
-      if (m.score !== null) {
-        totalWeightedScore += m.score * weights[m.key];
-        totalWeightUsed += weights[m.key];
-        attemptedModulesCount++;
-      }
-    });
-
-    let overallScore = 0;
-    if (totalWeightUsed > 0) {
-      overallScore = Math.round(totalWeightedScore / totalWeightUsed);
-    }
-
-    // Determine Readiness Status
-    let readinessStatus = 'Not Started';
-    if (attemptedModulesCount > 0) {
-      if (overallScore >= 80) readinessStatus = 'Interview Ready';
-      else if (overallScore >= 60) readinessStatus = 'On Track';
-      else readinessStatus = 'Needs Improvement';
-    }
+    const {
+      aptitudeScore,
+      codingScore,
+      techScore,
+      mockScore,
+      resumeScore,
+      modules,
+      overallScore,
+      readinessStatus
+    } = await computeStudentModuleSummary(userId);
 
     // Identify Strong & Weak Areas
     const strongAreas = [];
@@ -269,8 +195,11 @@ router.get('/summary', requireAuth, async (req, res) => {
       [overallScore, userId]
     );
 
-    // Fetch unified skill profile
-    const skillProfile = await getStudentSkillProfile(userId);
+    // Fetch unified skill profile & gamification summary
+    const [skillProfile, gamification] = await Promise.all([
+      getStudentSkillProfile(userId),
+      getGamificationOverview(userId).catch(() => null)
+    ]);
 
     return res.json({
       success: true,
@@ -284,7 +213,8 @@ router.get('/summary', requireAuth, async (req, res) => {
         strongAreas,
         weakAreas,
         recommendations,
-        skillProfile
+        skillProfile,
+        gamification
       }
     });
 

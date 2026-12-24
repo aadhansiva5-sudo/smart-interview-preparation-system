@@ -1,6 +1,7 @@
 const express = require('express');
 const { dbAsync } = require('../db');
 const { requireAuth } = require('../middleware/auth');
+const { computeStudentModuleSummary } = require('../services/readinessService');
 
 const router = express.Router();
 
@@ -10,7 +11,7 @@ router.get('/summary', requireAuth, async (req, res) => {
     const userId = req.session.userId;
 
     const user = await dbAsync.get(
-      'SELECT id, name, email, target_role, experience_level, created_at FROM users WHERE id = ?',
+      'SELECT id, name, email, target_role, experience_level, degree, graduation_year, created_at FROM users WHERE id = ?',
       [userId]
     );
 
@@ -18,80 +19,62 @@ router.get('/summary', requireAuth, async (req, res) => {
       return res.status(404).json({ success: false, error: 'User not found.' });
     }
 
-    let stats = await dbAsync.get(
-      'SELECT readiness_score, interviews_completed, practice_hours, topics_mastered, last_practice_date FROM student_stats WHERE user_id = ?',
-      [userId]
-    );
+    const [stats, summary, skillRows, studyTasks] = await Promise.all([
+      dbAsync.get(
+        'SELECT readiness_score, interviews_completed, practice_hours, topics_mastered, last_practice_date FROM student_stats WHERE user_id = ?',
+        [userId]
+      ),
+      computeStudentModuleSummary(userId),
+      dbAsync.all(
+        `SELECT id, skill_name, category, proficiency_score, mastery_score, verified_by_testing
+         FROM student_skill_profiles
+         WHERE user_id = ?
+         ORDER BY verified_by_testing DESC, proficiency_score DESC
+         LIMIT 6`,
+        [userId]
+      ),
+      dbAsync.all(
+        `SELECT id, title, topic, module_key, priority, estimated_minutes, plan_date
+         FROM ai_study_plan_tasks
+         WHERE user_id = ? AND status = 'pending'
+         ORDER BY plan_date DESC, id ASC
+         LIMIT 4`,
+        [userId]
+      ).catch(() => [])
+    ]);
 
-    if (!stats) {
-      stats = {
-        readiness_score: 65,
-        interviews_completed: 0,
-        practice_hours: 0.0,
-        topics_mastered: 0,
-        last_practice_date: new Date().toISOString()
-      };
-    }
+    const verifiedTopicsCount = skillRows.filter(s => s.verified_by_testing === 1).length;
+    const storedHours = stats && typeof stats.practice_hours === 'number'
+      ? Math.round(stats.practice_hours * 10) / 10
+      : 0;
 
-    // Fetch live attempt records from database tables safely
-    let aptitudeAttempts = [];
-    let codingAttempts = [];
-    let technicalAttempts = [];
-
-    try {
-      aptitudeAttempts = await dbAsync.all('SELECT percentage FROM aptitude_attempts WHERE user_id = ?', [userId]) || [];
-    } catch (e) { aptitudeAttempts = []; }
-
-    try {
-      codingAttempts = await dbAsync.all('SELECT status FROM coding_attempts WHERE user_id = ?', [userId]) || [];
-    } catch (e) { codingAttempts = []; }
-
-    try {
-      technicalAttempts = await dbAsync.all('SELECT percentage FROM technical_attempts WHERE user_id = ?', [userId]) || [];
-    } catch (e) { technicalAttempts = []; }
-
-    const totalSessions = aptitudeAttempts.length + codingAttempts.length + technicalAttempts.length;
-
-    let totalPctSum = 0;
-    let scoredCount = 0;
-
-    aptitudeAttempts.forEach(a => { if (typeof a.percentage === 'number') { totalPctSum += a.percentage; scoredCount++; } });
-    technicalAttempts.forEach(t => { if (typeof t.percentage === 'number') { totalPctSum += t.percentage; scoredCount++; } });
-    codingAttempts.forEach(c => {
-      totalPctSum += (c.status === 'Accepted' ? 100 : 30);
-      scoredCount++;
-    });
-
-    let liveReadiness = stats.readiness_score || 65;
-    if (scoredCount > 0) {
-      liveReadiness = Math.min(98, Math.max(50, Math.round(totalPctSum / scoredCount)));
-    }
-
-    const liveHours = Math.round(((stats.practice_hours || 0) + totalSessions * 0.4) * 10) / 10;
-    const liveTopics = Math.min(12, (stats.topics_mastered || 0) + (totalSessions > 0 ? Math.min(6, totalSessions) : 0));
-    const liveInterviews = (stats.interviews_completed || 0) + totalSessions;
-
+    // Keep readiness_score consistent with /api/progress/summary (5-module weighted overallScore)
+    // and never double-count practice_hours or total sessions.
     const dynamicStats = {
-      readiness_score: liveReadiness,
-      interviews_completed: liveInterviews,
-      practice_hours: liveHours,
-      topics_mastered: liveTopics,
-      last_practice_date: stats.last_practice_date || new Date().toISOString()
+      readiness_score: summary.overallScore,
+      readiness_status: summary.readinessStatus,
+      interviews_completed: summary.totalSessions,
+      practice_hours: storedHours,
+      topics_mastered: verifiedTopicsCount,
+      last_practice_date: (stats && stats.last_practice_date) || user.created_at || new Date().toISOString()
     };
 
-    // Recommended topics based on user's target role
-    const practiceTopics = [
-      { id: 1, title: 'Data Structures & Algorithms', category: 'Technical', progress: 75, totalQuestions: 40, status: 'In Progress' },
-      { id: 2, title: 'System Design & Architecture', category: 'Technical', progress: 40, totalQuestions: 25, status: 'In Progress' },
-      { id: 3, title: 'Behavioral & STAR Method', category: 'HR / Soft Skills', progress: 90, totalQuestions: 15, status: 'Mastered' },
-      { id: 4, title: 'Web Fundamentals & APIs', category: 'Technical', progress: 60, totalQuestions: 30, status: 'In Progress' }
-    ];
+    // Real DB-backed skill areas (empty array when unevaluated)
+    const practiceTopics = skillRows.map(s => ({
+      id: s.id,
+      title: s.skill_name,
+      category: s.category || 'Technical',
+      progress: Math.round(s.mastery_score ?? s.proficiency_score ?? 0),
+      status: s.verified_by_testing === 1 ? 'Verified' : 'Resume'
+    }));
 
-    // Upcoming mock interviews schedule
-    const upcomingSchedule = [
-      { id: 101, title: 'Mock System Design Interview', date: 'Tomorrow, 10:00 AM', interviewer: 'AI Coach (Upcoming)', type: 'Technical' },
-      { id: 102, title: 'Behavioral Readiness Assessment', date: 'Friday, 2:30 PM', interviewer: 'Peer Review', type: 'HR' }
-    ];
+    // Real DB-backed pending study-plan tasks (empty array when none exist — no fake hardcoded schedule)
+    const upcomingSchedule = (studyTasks || []).map(t => ({
+      id: t.id,
+      title: t.title,
+      date: `${t.plan_date} (${t.estimated_minutes || 20}m)`,
+      type: t.module_key || 'Study Plan'
+    }));
 
     return res.json({
       success: true,
@@ -109,36 +92,48 @@ router.get('/summary', requireAuth, async (req, res) => {
   }
 });
 
-// Update Profile Target Role / Experience Level / Name
+// Update Profile Target Role / Experience Level / Name / Education / Graduation Year
 router.put('/profile', requireAuth, async (req, res) => {
   try {
     const userId = req.session.userId;
-    const { targetRole, experienceLevel, name } = req.body;
+    const { targetRole, experienceLevel, name, degree, graduationYear } = req.body;
 
     if (!targetRole || !experienceLevel) {
       return res.status(400).json({ success: false, error: 'Target role and experience level are required.' });
     }
+
+    const safeDegree = typeof degree === 'string' ? degree.trim().slice(0, 80) : undefined;
+    const parsedGrad = graduationYear !== undefined && graduationYear !== ''
+      ? Math.min(2035, Math.max(2005, Math.round(Number(graduationYear) || 2026)))
+      : undefined;
+
+    const updates = ['target_role = ?', 'experience_level = ?'];
+    const params = [targetRole, experienceLevel];
 
     if (name !== undefined) {
       const trimmedName = String(name).trim();
       if (trimmedName.length < 2) {
         return res.status(400).json({ success: false, error: 'Name must be at least 2 characters.' });
       }
-      await dbAsync.run(
-        'UPDATE users SET target_role = ?, experience_level = ?, name = ? WHERE id = ?',
-        [targetRole, experienceLevel, trimmedName, userId]
-      );
-    } else {
-      await dbAsync.run(
-        'UPDATE users SET target_role = ?, experience_level = ? WHERE id = ?',
-        [targetRole, experienceLevel, userId]
-      );
+      updates.push('name = ?');
+      params.push(trimmedName);
     }
+    if (safeDegree !== undefined) {
+      updates.push('degree = ?');
+      params.push(safeDegree);
+    }
+    if (parsedGrad !== undefined) {
+      updates.push('graduation_year = ?');
+      params.push(parsedGrad);
+    }
+    params.push(userId);
+
+    await dbAsync.run(`UPDATE users SET ${updates.join(', ')} WHERE id = ?`, params);
 
     return res.json({
       success: true,
       message: 'Profile updated successfully!',
-      updatedProfile: { targetRole, experienceLevel, name }
+      updatedProfile: { targetRole, experienceLevel, name, degree: safeDegree, graduationYear: parsedGrad }
     });
 
   } catch (error) {

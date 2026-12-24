@@ -5,7 +5,9 @@
   "main": "server/index.js",
   "scripts": {
     "start": "node server/index.js",
-    "dev": "node server/index.js"
+    "dev": "node server/index.js",
+    "client:dev": "npm --prefix client run dev",
+    "client:build": "npm --prefix client run build"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",
@@ -18,6 +20,7 @@
     "multer": "^2.3.0",
     "nodemailer": "^10.1.1",
     "pdf-parse": "^2.4.5",
+    "razorpay": "^2.9.8",
     "sqlite3": "^5.1.7"
   }
 }
